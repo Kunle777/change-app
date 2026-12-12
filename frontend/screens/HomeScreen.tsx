@@ -75,7 +75,9 @@ export default function HomeScreen({ navigation }: any) {
   const [undatedTasksError, setUndatedTasksError] = useState(false);
   const [checkInStatus, setCheckInStatus] = useState<CheckInStatus | null>(null);
   const [checkingIn, setCheckingIn] = useState(false);
+  const [checkInFailed, setCheckInFailed] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [activeTask, setActiveTask] = useState<Task | null>(null);
 
   const timeOfDay = getTimeOfDay();
@@ -93,9 +95,11 @@ export default function HomeScreen({ navigation }: any) {
       setTasks((todayTasks ?? []).filter((t: Task) => t.status !== 'cancelled'));
       setCheckInStatus(status);
       setUndatedTasksError(false);
+      setLoadFailed(false);
       void getUndatedTasks().then(setUndatedTasks).catch(() => setUndatedTasksError(true));
     } catch (error) {
       console.log('Home load failed:', error);
+      setLoadFailed(true);
     }
   }, []);
 
@@ -114,12 +118,14 @@ export default function HomeScreen({ navigation }: any) {
   async function handleQuickMood(mood: number) {
     if (checkingIn) return;
     setCheckingIn(true);
+    setCheckInFailed(false);
     try {
       if (timeOfDay === 'morning') await submitMorningCheckin(mood, '');
       else await submitEveningCheckin(mood, '', null);
       await loadAll();
     } catch (e) {
       console.log('Quick check-in failed:', e);
+      setCheckInFailed(true);
     } finally {
       setCheckingIn(false);
     }
@@ -235,11 +241,46 @@ export default function HomeScreen({ navigation }: any) {
           </View>
         </View>
 
+        {/* Load failure */}
+        {loadFailed && (
+          <View
+            style={{
+              ...card,
+              marginTop: -24 * scale,
+              backgroundColor: colors.lavenderSurface,
+              borderColor: colors.danger,
+              flexDirection: 'row',
+              alignItems: 'center',
+            }}
+          >
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <AppText variant="title" style={{ color: colors.text }}>Couldn&apos;t load Home</AppText>
+              <AppText variant="body" style={{ color: colors.textMuted, marginTop: 2 * scale }}>
+                Check your connection and try again.
+              </AppText>
+            </View>
+            <TouchableOpacity
+              onPress={() => void loadAll()}
+              accessibilityRole="button"
+              accessibilityLabel="Retry loading Home"
+              style={{
+                backgroundColor: colors.primary,
+                borderRadius: 12,
+                paddingHorizontal: 16 * scale,
+                paddingVertical: 10 * scale,
+                marginLeft: 12 * scale,
+              }}
+            >
+              <AppText variant="body" style={{ color: '#fff', fontWeight: '700' }}>Retry</AppText>
+            </TouchableOpacity>
+          </View>
+        )}
+
         {/* Progress */}
         <View
           style={{
             ...card,
-            marginTop: -24 * scale,
+            marginTop: loadFailed ? 0 : -24 * scale,
             flexDirection: 'row',
             alignItems: 'center',
             elevation: 4,
@@ -326,6 +367,16 @@ export default function HomeScreen({ navigation }: any) {
               </View>
               {alreadyCheckedIn && <Ionicons name="checkmark-circle" size={26} color={colors.success} />}
             </View>
+
+            {checkInFailed && !alreadyCheckedIn && (
+              <AppText
+                variant="body"
+                accessibilityRole="alert"
+                style={{ color: colors.danger, marginTop: 8 * scale }}
+              >
+                That check-in didn&apos;t go through. Try again.
+              </AppText>
+            )}
 
             {!alreadyCheckedIn && (
               <>

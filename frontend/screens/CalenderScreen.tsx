@@ -10,6 +10,7 @@ import { getCalendarDates, getTasksByDate } from '../services/tasks';
 import { useTaskCompletion } from '../hooks/useTaskCompletion';
 import { useColors } from '../theme/colors';
 import { useTheme } from '../contexts/ThemeContext';
+import EmptyState from '../components/ui/EmptyState';
 import { localDateString } from '../utils/localDate';
 import type { Task } from '../types/task';
 
@@ -35,6 +36,7 @@ export default function CalendarScreen({ navigation }: any) {
   });
   const [dotDates, setDotDates] = useState<string[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [tasksError, setTasksError] = useState(false);
   const [filter, setFilter] = useState<Filter>('all');
   const [showFilterMenu, setShowFilterMenu] = useState(false);
   const [activeTask, setActiveTask] = useState<Task | null>(null);
@@ -52,9 +54,12 @@ export default function CalendarScreen({ navigation }: any) {
     const requestId = ++taskRequest.current;
     try {
       const result = await getTasksByDate(selectedDate, filter);
-      if (requestId === taskRequest.current) setTasks(result);
+      if (requestId !== taskRequest.current) return;
+      setTasks(result);
+      setTasksError(false);
     } catch (error) {
       console.log('Failed to load tasks for date:', error);
+      if (requestId === taskRequest.current) setTasksError(true);
     }
   }, [selectedDate, filter]);
 
@@ -210,17 +215,23 @@ export default function CalendarScreen({ navigation }: any) {
         )}
         ListEmptyComponent={
           completedTasks.length === 0 ? (
-            <View style={{ alignItems: 'center', marginTop: 36, paddingHorizontal: 20 }}>
-              <Ionicons name="leaf-outline" size={34} color={colors.textMuted} />
-              <Text style={{ color: colors.text, fontWeight: '700', marginTop: 10 }}>Nothing planned yet</Text>
-              <Text style={{ color: colors.textMuted, fontSize: 13, marginTop: 4 }}>A clear day is okay.</Text>
-              <TouchableOpacity
-                onPress={() => navigation.navigate('CreateTask', { prefilledDate: selectedDate })}
-                style={{ marginTop: 16, backgroundColor: colors.primarySoft, borderRadius: 999, paddingHorizontal: 18, paddingVertical: 10 }}
-              >
-                <Text style={{ color: colors.primary, fontWeight: '700' }}>+ Add a task</Text>
-              </TouchableOpacity>
-            </View>
+            tasksError ? (
+              <EmptyState
+                icon="cloud-offline-outline"
+                title="Couldn't load tasks"
+                message="Check your connection and try again."
+                actionLabel="Try again"
+                onAction={refresh}
+              />
+            ) : (
+              <EmptyState
+                icon="leaf-outline"
+                title="Nothing planned yet"
+                message="A clear day is okay."
+                actionLabel="Add a task"
+                onAction={() => navigation.navigate('CreateTask', { prefilledDate: selectedDate })}
+              />
+            )
           ) : null
         }
         ListFooterComponent={
@@ -243,21 +254,24 @@ export default function CalendarScreen({ navigation }: any) {
         }
       />
 
-      <Modal visible={showFilterMenu} transparent animationType="fade" onRequestClose={() => setShowFilterMenu(false)}>
-        <Pressable style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.3)' }} onPress={() => setShowFilterMenu(false)}>
+      <Modal visible={showFilterMenu} transparent animationType="slide" onRequestClose={() => setShowFilterMenu(false)}>
+        <Pressable style={{ flex: 1, backgroundColor: colors.overlay, justifyContent: 'flex-end' }} onPress={() => setShowFilterMenu(false)}>
           <View
             style={{
-              position: 'absolute',
-              right: 16,
-              top: insets.top + 330,
-              width: 190,
               backgroundColor: colors.surface,
-              borderRadius: 16,
-              borderWidth: 1,
-              borderColor: colors.border,
-              overflow: 'hidden',
+              borderTopLeftRadius: 20,
+              borderTopRightRadius: 20,
+              paddingHorizontal: 20,
+              paddingTop: 12,
+              paddingBottom: insets.bottom + 24,
             }}
           >
+            <View style={{ alignItems: 'center', marginBottom: 8 }}>
+              <View style={{ width: 40, height: 4, borderRadius: 2, backgroundColor: colors.border }} />
+            </View>
+            <Text style={{ color: colors.textMuted, fontSize: 12, fontWeight: '700', marginBottom: 4 }}>
+              Show tasks
+            </Text>
             {FILTERS.map((value) => (
               <TouchableOpacity
                 key={value}
@@ -265,10 +279,12 @@ export default function CalendarScreen({ navigation }: any) {
                   setFilter(value);
                   setShowFilterMenu(false);
                 }}
-                style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 13 }}
+                accessibilityRole="radio"
+                accessibilityState={{ selected: value === filter }}
+                style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 13, minHeight: 44 }}
               >
-                <Text style={{ color: colors.text, fontWeight: value === filter ? '700' : '400' }}>{FILTER_LABELS[value]}</Text>
-                {value === filter && <Ionicons name="checkmark" size={18} color={colors.primary} />}
+                <Text style={{ color: colors.text, fontSize: 15, fontWeight: value === filter ? '700' : '400' }}>{FILTER_LABELS[value]}</Text>
+                {value === filter && <Ionicons name="checkmark" size={20} color={colors.primary} />}
               </TouchableOpacity>
             ))}
           </View>

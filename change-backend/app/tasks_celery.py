@@ -3,7 +3,7 @@ import logging
 from datetime import datetime, timezone
 from dateutil.relativedelta import relativedelta
 from celery_app import celery_app
-from app.celery_database import celery_db_session
+from app.celery_database import maintenance_db_session
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.tasks.models import Task, StatusEnum, TaskEvent, TaskEventOutbox, TaskEventType
 from app.tasks.service import (
@@ -39,7 +39,7 @@ def _send_remote_reminder(task: Task) -> bool:
 
 
 async def _check_reminders_async():
-    async with celery_db_session() as db:
+    async with maintenance_db_session("app.tasks_celery.check_reminders") as db:
         due_tasks = await get_due_reminders(db)
         for task in due_tasks:
             local_scheduled = False
@@ -83,7 +83,7 @@ def check_reminders():
 
 
 async def _record_overdue_task_events_async():
-    async with celery_db_session() as db:
+    async with maintenance_db_session("app.tasks_celery.record_overdue_task_events_job") as db:
         await record_overdue_events(db)
 
 
@@ -93,7 +93,7 @@ def record_overdue_task_events_job():
 
 
 async def _deliver_task_event_outbox_async():
-    async with celery_db_session() as db:
+    async with maintenance_db_session("app.tasks_celery.deliver_task_event_outbox_job") as db:
         await deliver_task_event_outbox(db)
 
 
@@ -140,7 +140,7 @@ async def _spawn_recurring_async(db: AsyncSession):
 
 
 async def _spawn_recurring_tasks_async():
-    async with celery_db_session() as db:
+    async with maintenance_db_session("app.tasks_celery.spawn_recurring_task_job") as db:
         await _spawn_recurring_async(db)
 
 

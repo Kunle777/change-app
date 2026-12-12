@@ -5,6 +5,7 @@ export type ChatMessage = {
   timestamp: string;
   pendingActionId?: string;
   pendingActionSummary?: string;
+  pendingActionKind?: string | null;
   pendingActionStatus?: string;
   sources?: import('./MemorySources').MemorySource[];
   /** A calm error bubble; `retryText` is what to resend. */

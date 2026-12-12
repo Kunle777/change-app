@@ -5,7 +5,7 @@ import uuid
 from datetime import date, datetime, time, timezone
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai import gemini
@@ -32,8 +32,9 @@ async def create_brain_dump(db: AsyncSession, brain_dump: BrainDumpCreate, user_
         is_converted=False,
     )
     db.add(db_brain_dump)
-    await db.commit()
+    await db.flush()
     await db.refresh(db_brain_dump)
+    await db.commit()
     enqueue_memory_source_index(
         source_type="brain_dump",
         source_id=db_brain_dump.id,
@@ -98,15 +99,24 @@ async def update_brain_dump(
         source_id=brain_dump_id,
         user_id=user_id,
     )
-    existing.content = brain_dump.content
+    # One round trip instead of flush+refresh: RETURNING carries the
+    # trigger-set updated_at back with the updated row.
+    result = await db.execute(
+        update(BrainDump)
+        .where(BrainDump.id == brain_dump_id, BrainDump.user_id == user_id)
+        .values(content=brain_dump.content)
+        .returning(BrainDump)
+    )
+    updated = result.scalar_one_or_none()
+    if updated is None:
+        return None
     await db.commit()
-    await db.refresh(existing)
     enqueue_memory_source_index(
         source_type="brain_dump",
-        source_id=existing.id,
+        source_id=updated.id,
         user_id=user_id,
     )
-    return existing
+    return updated
 
 
 PRIORITY_MAP = {
@@ -116,7 +126,12 @@ PRIORITY_MAP = {
 }
 
 
-async def parse_dump(db: AsyncSession, dump_id: uuid.UUID, user_id: uuid.UUID):
+async def parse_dump(
+    db: AsyncSession,
+    dump_id: uuid.UUID,
+    user_id: uuid.UUID,
+    timezone_name: str | None = None,
+):
     dump = await get_brain_dump_by_id(db, dump_id, user_id)
     if not dump:
         return None
@@ -126,6 +141,7 @@ async def parse_dump(db: AsyncSession, dump_id: uuid.UUID, user_id: uuid.UUID):
         user_id,
         "task_planning",
         "",
+        timezone_name=timezone_name,
         additional_instructions=(
             "Extract distinct actionable tasks from the supplied note and return a JSON "
             "array. Each item must contain 'title' (short, action-oriented) and 'priority' "
@@ -306,11 +322,11 @@ async def convert_to_task(
                 event_type=TaskEventType.CREATED,
                 metadata={"source": "brain_dump", "brain_dump_id": str(dump.id)},
             )
+        for task in created_tasks:
+            await db.refresh(task)
         await db.commit()
     except Exception:
         await db.rollback()
         raise
 
-    for task in created_tasks:
-        await db.refresh(task)
     return created_tasks

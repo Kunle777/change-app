@@ -6,7 +6,7 @@ planning, budgeting, tool policy and prompt assembly are the real code.
 """
 import os
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -74,11 +74,16 @@ async def run_scenario(scenario: Scenario):
     retrieve = AsyncMock(return_value=scenario.memory or RetrievalResult("none_found", mode="vector"))
     load_tasks = AsyncMock(return_value=scenario.tasks or task_facts(scenario.open_titles))
     load_behavior = AsyncMock(return_value=scenario.behavior or BehaviorFacts("none_found", "Behavioral observations: not enough recorded task events. Do not invent patterns."))
+    @asynccontextmanager
+    async def _fake_branch_session(user_id):
+        yield SimpleNamespace()
+
     with ExitStack() as stack:
+        stack.enter_context(patch.object(context_service, "_branch_session", _fake_branch_session))
         stack.enter_context(patch.object(context_service, "resolve_user_timezone", AsyncMock(return_value=ZoneInfo("Africa/Lagos"))))
         stack.enter_context(patch.object(context_service, "compute_data_freshness", AsyncMock(return_value=freshness)))
         stack.enter_context(patch.object(context_service, "load_recent_turns", AsyncMock(return_value=turns)))
-        stack.enter_context(patch.object(context_service, "load_open_task_titles", AsyncMock(return_value=list(scenario.open_titles))))
+        stack.enter_context(patch.object(context_service, "load_open_tasks", AsyncMock(return_value=[SimpleNamespace(title=title) for title in scenario.open_titles])))
         stack.enter_context(patch.object(context_service, "load_task_facts", load_tasks))
         stack.enter_context(patch.object(context_service, "load_behavior_observations", load_behavior))
         stack.enter_context(patch.object(context_service, "retrieve_memories", retrieve))

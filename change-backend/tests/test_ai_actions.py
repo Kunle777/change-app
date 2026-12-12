@@ -40,6 +40,16 @@ class FakeSession:
         self.rollback = AsyncMock()
 
 
+def _pending_row(pending_id, status="pending", tool_name="update_task", arguments=None):
+    return SimpleNamespace(
+        id=pending_id,
+        status=status,
+        tool_name=tool_name,
+        arguments=arguments if arguments is not None else {},
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+
+
 class AIActionTests(unittest.IsolatedAsyncioTestCase):
     async def test_create_tool_auto_executes_without_staging_confirmation(self):
         user = SimpleNamespace(id=uuid.uuid4())
@@ -563,12 +573,12 @@ class AIActionTests(unittest.IsolatedAsyncioTestCase):
         pending_id = uuid.uuid4()
         conversation = SimpleNamespace(id=uuid.uuid4(), updated_at=datetime.now(timezone.utc))
         latest = SimpleNamespace(pending_action_id=pending_id)
-        db = FakeSession(SimpleNamespace(id=pending_id, status="pending"))
+        db = FakeSession([_pending_row(pending_id)])
         user = SimpleNamespace(id=uuid.uuid4())
         with patch.object(
             ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
         ), patch.object(
-            ai_service, "_latest_interaction", new=AsyncMock(return_value=latest)
+            ai_service, "load_recent_turns", new=AsyncMock(return_value=[latest])
         ), patch.object(
             action_service, "confirm_pending_action",
             new=AsyncMock(return_value={"status": "updated"}),
@@ -594,12 +604,12 @@ class AIActionTests(unittest.IsolatedAsyncioTestCase):
             resolved_action_id=pending_id,
             resolved_action_status="pending",
         )
-        db = FakeSession(SimpleNamespace(id=pending_id, status="pending"))
+        db = FakeSession([_pending_row(pending_id)])
         user = SimpleNamespace(id=uuid.uuid4())
         with patch.object(
             ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
         ), patch.object(
-            ai_service, "_latest_interaction", new=AsyncMock(return_value=latest)
+            ai_service, "load_recent_turns", new=AsyncMock(return_value=[latest])
         ), patch.object(
             action_service, "confirm_pending_action",
             new=AsyncMock(return_value={"status": "updated"}),
@@ -621,12 +631,12 @@ class AIActionTests(unittest.IsolatedAsyncioTestCase):
         pending_id = uuid.uuid4()
         conversation = SimpleNamespace(id=uuid.uuid4(), updated_at=datetime.now(timezone.utc))
         latest = SimpleNamespace(pending_action_id=pending_id)
-        db = FakeSession(SimpleNamespace(id=pending_id, status="pending"))
+        db = FakeSession([_pending_row(pending_id)])
         user = SimpleNamespace(id=uuid.uuid4())
         with patch.object(
             ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
         ), patch.object(
-            ai_service, "_latest_interaction", new=AsyncMock(return_value=latest)
+            ai_service, "load_recent_turns", new=AsyncMock(return_value=[latest])
         ), patch.object(
             action_service, "confirm_pending_action",
             new=AsyncMock(return_value={"status": "error", "retryable": True}),
@@ -640,6 +650,528 @@ class AIActionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.resolved_action_status, "pending")
         self.assertIn("couldn't safely", result.message)
+
+    def test_confirmation_choice_accepts_natural_phrasing_only(self):
+        for message in (
+            "Yes", "yes", "YES!", "yeah", "yep", "sure", "confirm", "do it",
+            "go ahead", "proceed", "please do", "ok", "okay",
+            "Yes, please do it.", "yes please", "please do it",
+            "Yes, go ahead.", "yes, go ahead", "please go ahead",
+        ):
+            self.assertTrue(
+                ai_service._confirmation_choice(message), f"should confirm: {message!r}"
+            )
+        for message in (
+            "No", "no", "NO.", "nope", "nah", "reject", "cancel", "cancel that",
+            "never mind", "nevermind", "don't", "do not", "no thanks",
+            "No, don't do it.", "not now",
+        ):
+            self.assertFalse(
+                ai_service._confirmation_choice(message), f"should refuse: {message!r}"
+            )
+        for message in (
+            "", "yes, I like portfolios", "yesterday was good", "maybe later",
+            "you know what", "It's a no from me", "yes but only the website one",
+            "no way, tell me more", "okay so what are my tasks",
+        ):
+            self.assertIsNone(
+                ai_service._confirmation_choice(message), f"must not decide: {message!r}"
+            )
+
+    async def test_yes_after_clarification_still_confirms_the_proposal(self):
+        pending_id = uuid.uuid4()
+        conversation = SimpleNamespace(id=uuid.uuid4(), updated_at=datetime.now(timezone.utc))
+        proposal = SimpleNamespace(pending_action_id=pending_id)
+        clarification = SimpleNamespace(pending_action_id=None)
+        db = FakeSession([_pending_row(pending_id)])
+        user = SimpleNamespace(id=uuid.uuid4())
+        with patch.object(
+            ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
+        ), patch.object(
+            ai_service, "load_recent_turns",
+            new=AsyncMock(return_value=[proposal, clarification]),
+        ), patch.object(
+            action_service, "confirm_pending_action",
+            new=AsyncMock(return_value={"status": "updated"}),
+        ) as confirm, patch.object(
+            ai_service, "assemble_coaching_context",
+            new=AsyncMock(side_effect=AssertionError("confirmation must not call Gemini")),
+        ):
+            result = await ai_service.handle_chat(
+                db, user, "Yes", conversation_id=conversation.id
+            )
+        confirm.assert_awaited_once_with(db, user, pending_id, commit=False)
+        self.assertEqual(result.resolved_action_status, "updated")
+
+    async def test_yes_confirms_the_newest_live_proposal(self):
+        old_id, new_id = uuid.uuid4(), uuid.uuid4()
+        conversation = SimpleNamespace(id=uuid.uuid4(), updated_at=datetime.now(timezone.utc))
+        turns = [
+            SimpleNamespace(pending_action_id=old_id),
+            SimpleNamespace(pending_action_id=new_id),
+        ]
+        db = FakeSession([_pending_row(old_id), _pending_row(new_id)])
+        user = SimpleNamespace(id=uuid.uuid4())
+        with patch.object(
+            ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
+        ), patch.object(
+            ai_service, "load_recent_turns", new=AsyncMock(return_value=turns)
+        ), patch.object(
+            action_service, "confirm_pending_action",
+            new=AsyncMock(return_value={"status": "created"}),
+        ) as confirm, patch.object(
+            ai_service, "assemble_coaching_context",
+            new=AsyncMock(side_effect=AssertionError("confirmation must not call Gemini")),
+        ):
+            await ai_service.handle_chat(
+                db, user, "Yes, please do it.", conversation_id=conversation.id
+            )
+        confirm.assert_awaited_once_with(db, user, new_id, commit=False)
+
+    async def test_yes_skips_a_resolved_proposal_for_a_live_one(self):
+        old_id, live_id = uuid.uuid4(), uuid.uuid4()
+        conversation = SimpleNamespace(id=uuid.uuid4(), updated_at=datetime.now(timezone.utc))
+        turns = [
+            SimpleNamespace(pending_action_id=live_id),
+            SimpleNamespace(pending_action_id=old_id),
+        ]
+        db = FakeSession([_pending_row(old_id, status="confirmed"), _pending_row(live_id)])
+        user = SimpleNamespace(id=uuid.uuid4())
+        with patch.object(
+            ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
+        ), patch.object(
+            ai_service, "load_recent_turns", new=AsyncMock(return_value=turns)
+        ), patch.object(
+            action_service, "confirm_pending_action",
+            new=AsyncMock(return_value={"status": "updated"}),
+        ) as confirm, patch.object(
+            ai_service, "assemble_coaching_context",
+            new=AsyncMock(side_effect=AssertionError("confirmation must not call Gemini")),
+        ):
+            await ai_service.handle_chat(
+                db, user, "Yes", conversation_id=conversation.id
+            )
+        confirm.assert_awaited_once_with(db, user, live_id, commit=False)
+
+    async def test_yes_on_a_resolved_proposal_explains_instead_of_confirming(self):
+        pending_id = uuid.uuid4()
+        conversation = SimpleNamespace(id=uuid.uuid4(), updated_at=datetime.now(timezone.utc))
+        latest = SimpleNamespace(pending_action_id=pending_id)
+        db = FakeSession([_pending_row(pending_id, status="confirmed")])
+        user = SimpleNamespace(id=uuid.uuid4())
+        with patch.object(
+            ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
+        ), patch.object(
+            ai_service, "load_recent_turns", new=AsyncMock(return_value=[latest])
+        ), patch.object(
+            action_service, "confirm_pending_action", new=AsyncMock()
+        ) as confirm, patch.object(
+            ai_service, "assemble_coaching_context",
+            new=AsyncMock(side_effect=AssertionError("stale proposal must not call Gemini")),
+        ):
+            result = await ai_service.handle_chat(
+                db, user, "Yes", conversation_id=conversation.id
+            )
+        confirm.assert_not_awaited()
+        self.assertIn("no longer waiting", result.message)
+
+    def test_selection_matching_prefers_numbers_then_unique_titles(self):
+        candidates = [
+            {"task_id": str(uuid.uuid4()), "title": "portfolio website"},
+            {"task_id": str(uuid.uuid4()), "title": "portfolio slides"},
+        ]
+        match = ai_service.match_selection_candidate
+        self.assertEqual(match("2", candidates), 1)
+        self.assertEqual(match("number 2", candidates), 1)
+        self.assertEqual(match("second", candidates), 1)
+        self.assertEqual(match("the second one", candidates), 1)
+        self.assertEqual(match("The website one.", candidates), 0)
+        self.assertEqual(match("slides", candidates), 1)
+        self.assertIsNone(match("9", candidates))
+        self.assertIsNone(match("ninth", candidates))
+        self.assertIsNone(match("portfolio", candidates))
+        self.assertIsNone(match("", candidates))
+        self.assertIsNone(match("yes", candidates))
+        self.assertIsNone(match("2", []))
+
+    async def test_ambiguous_update_stages_a_numbered_selection(self):
+        user = SimpleNamespace(id=uuid.uuid4(), last_active_timezone="Africa/Lagos")
+        task_a = SimpleNamespace(
+            id=uuid.uuid4(), title="portfolio website",
+            status=tool_executor.StatusEnum.pending, due_date=None,
+            priority=tool_executor.PriorityEnum.medium, is_deleted=False,
+            created_at=None,
+        )
+        task_b = SimpleNamespace(
+            id=uuid.uuid4(), title="portfolio slides",
+            status=tool_executor.StatusEnum.pending, due_date=None,
+            priority=tool_executor.PriorityEnum.medium, is_deleted=False,
+            created_at=None,
+        )
+        db = FakeSession([task_a, task_b])
+        outcome = await action_service.handle_tool_call(
+            db, user, uuid.uuid4(), "update_task",
+            {"task_name": "portfolio", "priority": "high"},
+            eligible=True, request_message="Set my portfolio task to high priority.",
+        )
+        self.assertEqual(outcome["status"], "awaiting_selection")
+        self.assertEqual(outcome["kind"], "select_task")
+        self.assertEqual(len(outcome["candidates"]), 2)
+        staged = db.add.call_args.args[0]
+        self.assertEqual(staged.tool_name, "select_task")
+        stored = staged.arguments["candidates"]
+        self.assertEqual(
+            [c["title"] for c in stored],
+            [c["title"] for c in outcome["candidates"]],
+        )
+        self.assertEqual(
+            {c["title"] for c in stored},
+            {"portfolio website", "portfolio slides"},
+        )
+        self.assertEqual(staged.arguments["original_tool"], "update_task")
+        self.assertEqual(staged.arguments["original_args"], {"priority": "high"})
+
+    async def test_numbered_reply_stages_the_real_proposal(self):
+        user = SimpleNamespace(id=uuid.uuid4())
+        select_id = uuid.uuid4()
+        task_id = uuid.uuid4()
+        conversation = SimpleNamespace(id=uuid.uuid4(), updated_at=datetime.now(timezone.utc))
+        select_row = _pending_row(
+            select_id,
+            tool_name="select_task",
+            arguments={
+                "candidates": [
+                    {"task_id": str(task_id), "title": "portfolio website"},
+                    {"task_id": str(uuid.uuid4()), "title": "portfolio slides"},
+                ],
+                "original_tool": "update_task",
+                "original_args": {"priority": "high"},
+                "request_message": "Set my portfolio task to high priority.",
+            },
+        )
+        task = SimpleNamespace(
+            id=task_id, title="portfolio website",
+            status=tool_executor.StatusEnum.pending, due_date=None,
+            priority=tool_executor.PriorityEnum.medium,
+            is_deleted=False, reminder_time=None, recurrence=None,
+        )
+        db = FakeSession()
+        db.execute = AsyncMock(side_effect=[FakeResult([select_row]), FakeResult(task)])
+        latest = SimpleNamespace(pending_action_id=select_id)
+        with patch.object(
+            ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
+        ), patch.object(
+            ai_service, "load_recent_turns", new=AsyncMock(return_value=[latest])
+        ), patch.object(
+            ai_service, "assemble_coaching_context",
+            new=AsyncMock(side_effect=AssertionError("selection must not call Gemini")),
+        ):
+            result = await ai_service.handle_chat(
+                db, user, "1", conversation_id=conversation.id
+            )
+        self.assertIsNotNone(result.pending_action_id)
+        self.assertEqual(result.pending_action_kind, "update_task")
+        self.assertIn("confirm or reject", result.message)
+        self.assertEqual(select_row.status, "confirmed")
+        self.assertEqual(
+            select_row.outcome, {"status": "resolved", "selected_task_id": str(task_id)}
+        )
+
+    async def test_tied_reply_relists_without_staging(self):
+        user = SimpleNamespace(id=uuid.uuid4())
+        select_id = uuid.uuid4()
+        conversation = SimpleNamespace(id=uuid.uuid4(), updated_at=datetime.now(timezone.utc))
+        select_row = _pending_row(
+            select_id,
+            tool_name="select_task",
+            arguments={
+                "candidates": [
+                    {"task_id": str(uuid.uuid4()), "title": "portfolio website"},
+                    {"task_id": str(uuid.uuid4()), "title": "portfolio slides"},
+                ],
+                "original_tool": "update_task",
+                "original_args": {"priority": "high"},
+                "request_message": "Set my portfolio task to high priority.",
+            },
+        )
+        db = FakeSession([select_row])
+        latest = SimpleNamespace(pending_action_id=select_id)
+        with patch.object(
+            ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
+        ), patch.object(
+            ai_service, "load_recent_turns", new=AsyncMock(return_value=[latest])
+        ), patch.object(
+            ai_service, "assemble_coaching_context",
+            new=AsyncMock(side_effect=AssertionError("re-list must not call Gemini")),
+        ):
+            result = await ai_service.handle_chat(
+                db, user, "portfolio", conversation_id=conversation.id
+            )
+        self.assertIsNone(result.pending_action_id)
+        self.assertIn("1. portfolio website", result.message)
+        self.assertIn("2. portfolio slides", result.message)
+        self.assertEqual(select_row.status, "pending")
+
+    async def test_expired_selection_reports_recovery(self):
+        user = SimpleNamespace(id=uuid.uuid4())
+        select_id = uuid.uuid4()
+        conversation = SimpleNamespace(id=uuid.uuid4(), updated_at=datetime.now(timezone.utc))
+        select_row = _pending_row(select_id, tool_name="select_task", arguments={
+            "candidates": [{"task_id": str(uuid.uuid4()), "title": "portfolio website"}],
+            "original_tool": "update_task",
+            "original_args": {"priority": "high"},
+            "request_message": "Set my portfolio task to high priority.",
+        })
+        select_row.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db = FakeSession([select_row])
+        latest = SimpleNamespace(pending_action_id=select_id)
+        with patch.object(
+            ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
+        ), patch.object(
+            ai_service, "load_recent_turns", new=AsyncMock(return_value=[latest])
+        ), patch.object(
+            ai_service, "assemble_coaching_context",
+            new=AsyncMock(side_effect=AssertionError("expiry must not call Gemini")),
+        ):
+            result = await ai_service.handle_chat(
+                db, user, "1", conversation_id=conversation.id
+            )
+        self.assertIn("expired", result.message)
+        self.assertEqual(result.resolved_action_status, "expired")
+        self.assertEqual(select_row.status, "expired")
+
+    async def test_pending_list_reports_tool_kind_and_result_title(self):
+        user = SimpleNamespace(id=uuid.uuid4())
+        rows = [
+            SimpleNamespace(
+                id=uuid.uuid4(), summary="Which task did you mean?",
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                status="pending", outcome=None, tool_name="select_task",
+            ),
+            SimpleNamespace(
+                id=uuid.uuid4(), summary='Add task "Call mum"?',
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                status="confirmed", outcome={"status": "created", "title": "Call mum"},
+                tool_name="create_task",
+            ),
+        ]
+        db = FakeSession(rows)
+        listed = await action_service.list_pending_actions(db, user, uuid.uuid4())
+        by_tool = {entry["tool_name"]: entry for entry in listed}
+        self.assertEqual(by_tool["select_task"]["status"], "pending")
+        self.assertIsNone(by_tool["select_task"]["result_title"])
+        self.assertEqual(by_tool["create_task"]["status"], "created")
+        self.assertEqual(by_tool["create_task"]["result_title"], "Call mum")
+
+    async def test_direct_confirm_on_a_selection_stays_pending(self):
+        user = SimpleNamespace(id=uuid.uuid4())
+        select_id = uuid.uuid4()
+        select_row = _pending_row(select_id, tool_name="select_task")
+        db = FakeSession(select_row)
+        outcome = await action_service.confirm_pending_action(db, user, select_id)
+        self.assertEqual(outcome["status"], "error")
+        self.assertTrue(outcome["retryable"])
+        self.assertIn("number", outcome["reason"])
+        db.commit.assert_not_awaited()
+
+    async def test_unrelated_message_with_live_selection_falls_through(self):
+        user = SimpleNamespace(id=uuid.uuid4())
+        select_id = uuid.uuid4()
+        conversation = SimpleNamespace(id=uuid.uuid4(), updated_at=datetime.now(timezone.utc))
+        select_row = _pending_row(select_id, tool_name="select_task", arguments={
+            "candidates": [{"task_id": str(uuid.uuid4()), "title": "portfolio website"}],
+            "original_tool": "update_task",
+            "original_args": {"priority": "high"},
+            "request_message": "Set my portfolio task to high priority.",
+        })
+        db = FakeSession([select_row])
+        latest = SimpleNamespace(pending_action_id=select_id)
+        coaching = SimpleNamespace(
+            intent="general_coaching",
+            plan=SimpleNamespace(action_intent=False),
+            system_prompt="sys",
+            history=[],
+            context_payload="",
+            allow_tools=False,
+            allowed_tool_names=frozenset(),
+            action_request_message="",
+            require_confirmation=False,
+            memory_sources=[],
+            context_used="",
+            freshness=SimpleNamespace(tier=SimpleNamespace(value="rich")),
+        )
+        with patch.object(
+            ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
+        ), patch.object(
+            ai_service, "load_recent_turns", new=AsyncMock(return_value=[latest])
+        ), patch.object(
+            ai_service, "assemble_coaching_context", new=AsyncMock(return_value=coaching)
+        ) as assemble, patch.object(
+            ai_service.gemini, "generate_chat_response_with_tools",
+            return_value={"text": "Nice weather.", "tool_call": None},
+        ), patch.object(
+            ai_service, "enqueue_memory_source_index", new=Mock()
+        ):
+            result = await ai_service.handle_chat(
+                db, user, "How is the weather?", conversation_id=conversation.id
+            )
+        assemble.assert_awaited_once()
+        self.assertEqual(result.message, "Nice weather.")
+
+    async def test_yes_with_no_proposal_at_all_falls_through_to_coaching(self):
+        conversation = SimpleNamespace(id=uuid.uuid4(), updated_at=datetime.now(timezone.utc))
+        latest = SimpleNamespace(
+            pending_action_id=None, resolved_action_id=uuid.uuid4(),
+            resolved_action_status="updated",
+        )
+        db = FakeSession()
+        user = SimpleNamespace(id=uuid.uuid4())
+        coaching = SimpleNamespace(
+            intent="general_coaching",
+            plan=SimpleNamespace(action_intent=False),
+            system_prompt="sys",
+            history=[],
+            context_payload="",
+            allow_tools=False,
+            allowed_tool_names=frozenset(),
+            action_request_message="",
+            require_confirmation=False,
+            memory_sources=[],
+            context_used="",
+            freshness=SimpleNamespace(tier=SimpleNamespace(value="rich")),
+        )
+        with patch.object(
+            ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
+        ), patch.object(
+            ai_service, "load_recent_turns", new=AsyncMock(return_value=[latest])
+        ), patch.object(
+            action_service, "confirm_pending_action", new=AsyncMock()
+        ) as confirm, patch.object(
+            ai_service, "assemble_coaching_context", new=AsyncMock(return_value=coaching)
+        ) as assemble, patch.object(
+            ai_service.gemini, "generate_chat_response_with_tools",
+            return_value={"text": "Great.", "tool_call": None},
+        ), patch.object(
+            ai_service, "enqueue_memory_source_index", new=Mock()
+        ):
+            result = await ai_service.handle_chat(
+                db, user, "Yes", conversation_id=conversation.id
+            )
+        confirm.assert_not_awaited()
+        assemble.assert_awaited_once()
+        self.assertEqual(result.message, "Great.")
+
+    async def test_chat_reuses_loaded_turns_for_context_assembly(self):
+        conversation = SimpleNamespace(id=uuid.uuid4(), updated_at=datetime.now(timezone.utc))
+        older = SimpleNamespace(
+            id=uuid.uuid4(), pending_action_id=None, resolved_action_status=None
+        )
+        latest = SimpleNamespace(
+            id=uuid.uuid4(), pending_action_id=None, resolved_action_status=None
+        )
+        turns = [older, latest]
+        db = FakeSession()
+        user = SimpleNamespace(id=uuid.uuid4())
+        coaching = SimpleNamespace(
+            intent="general_coaching",
+            plan=SimpleNamespace(action_intent=False),
+            system_prompt="sys",
+            history=[],
+            context_payload="",
+            allow_tools=False,
+            allowed_tool_names=frozenset(),
+            action_request_message="",
+            require_confirmation=False,
+            memory_sources=[],
+            context_used="",
+            freshness=SimpleNamespace(tier=SimpleNamespace(value="rich")),
+        )
+        with patch.object(
+            ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
+        ), patch.object(
+            ai_service, "load_recent_turns", new=AsyncMock(return_value=turns)
+        ), patch.object(
+            ai_service, "assemble_coaching_context", new=AsyncMock(return_value=coaching)
+        ) as assemble, patch.object(
+            ai_service.gemini, "generate_chat_response_with_tools",
+            return_value={"text": "hello there", "tool_call": None},
+        ), patch.object(
+            ai_service, "enqueue_memory_source_index", new=Mock()
+        ):
+            result = await ai_service.handle_chat(
+                db, user, "hello", conversation_id=conversation.id
+            )
+        assemble.assert_awaited_once()
+        self.assertEqual(assemble.await_args.kwargs["preloaded_turns"], turns)
+        self.assertEqual(result.intent, "general_coaching")
+        self.assertEqual(result.conversation_id, conversation.id)
+
+    async def test_chat_defaults_timezone_from_loaded_user(self):
+        from app.ai.freshness_service import DEFAULT_TIMEZONE
+
+        seen = {}
+
+        async def capture(db, user_id, message, timezone_name):
+            seen["timezone_name"] = timezone_name
+            raise RuntimeError("stop after capture")
+
+        user = SimpleNamespace(id=uuid.uuid4(), last_active_timezone=None)
+        with patch.object(
+            ai_service, "get_or_create_active_conversation", new=capture
+        ):
+            with self.assertRaises(RuntimeError):
+                await ai_service.handle_chat(FakeSession(), user, "hello")
+        # None everywhere must still resolve without a query downstream.
+        self.assertEqual(seen["timezone_name"], DEFAULT_TIMEZONE)
+
+    async def test_chat_uses_stored_timezone_when_request_has_none(self):
+        seen = {}
+
+        async def capture(db, user_id, message, timezone_name):
+            seen["timezone_name"] = timezone_name
+            raise RuntimeError("stop after capture")
+
+        user = SimpleNamespace(id=uuid.uuid4(), last_active_timezone="Africa/Lagos")
+        with patch.object(
+            ai_service, "get_or_create_active_conversation", new=capture
+        ):
+            with self.assertRaises(RuntimeError):
+                await ai_service.handle_chat(FakeSession(), user, "hello")
+        self.assertEqual(seen["timezone_name"], "Africa/Lagos")
+
+    async def test_chat_prefers_request_timezone_over_stored(self):
+        seen = {}
+
+        async def capture(db, user_id, message, timezone_name):
+            seen["timezone_name"] = timezone_name
+            raise RuntimeError("stop after capture")
+
+        user = SimpleNamespace(id=uuid.uuid4(), last_active_timezone="Africa/Lagos")
+        with patch.object(
+            ai_service, "get_or_create_active_conversation", new=capture
+        ):
+            with self.assertRaises(RuntimeError):
+                await ai_service.handle_chat(
+                    FakeSession(), user, "hello", timezone_name="Europe/Paris"
+                )
+        self.assertEqual(seen["timezone_name"], "Europe/Paris")
+
+    async def test_increment_usage_is_a_single_atomic_upsert(self):
+        from sqlalchemy.dialects import postgresql
+
+        db = FakeSession()
+        await ai_service.increment_usage(db, uuid.uuid4())
+        db.execute.assert_awaited_once()
+        statement = db.execute.await_args.args[0]
+        compiled = str(
+            statement.compile(
+                dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+            )
+        ).upper()
+        self.assertIn("INSERT INTO AI_USAGE_LOGS", compiled)
+        self.assertIn("ON CONFLICT", compiled)
+        self.assertIn("UQ_USER_USAGE_DATE", compiled)
+        db.commit.assert_awaited_once()
 
     async def test_repeated_chat_request_reuses_saved_idempotent_result(self):
         request_id = uuid.uuid4()

@@ -153,8 +153,83 @@ class NoToolsHonestyTests(unittest.TestCase):
             sanitize_assistant_response("Tool note: no task tools are available this turn."),
         )
 
+    def test_empty_model_responses_get_a_safe_fallback(self):
+        from app.ai.service import _safe_model_response, sanitize_assistant_response
+
+        for empty in (None, "", "   "):
+            with self.subTest(empty=empty):
+                fallback = sanitize_assistant_response(empty)
+                self.assertTrue(fallback.strip())
+                self.assertIn("What would you like to do", fallback)
+                self.assertEqual(
+                    _safe_model_response(empty, action_requested=True), fallback
+                )
+                self.assertEqual(
+                    _safe_model_response(empty, action_requested=False), fallback
+                )
+
     def test_model_cannot_claim_task_success_without_execution(self):
         from app.ai.service import _safe_model_response
 
         response = _safe_model_response("I moved Sing barry to 6 pm.", action_requested=True)
         self.assertNotIn("moved Sing barry", response)
+
+    def test_model_cannot_fabricate_in_flight_execution_on_action_turns(self):
+        from app.ai.service import _safe_model_response
+
+        for text in (
+            "I've sent the request to update your portfolio task deadline to Friday. "
+            "Once the update completes, I'll let you know.",
+            "I have submitted the change and I'll let you know when it is done.",
+            "Your request was sent and is being processed.",
+        ):
+            response = _safe_model_response(text, action_requested=True)
+            self.assertIn("haven't changed anything yet", response)
+
+    def test_progress_words_pass_through_on_non_action_turns(self):
+        from app.ai.service import _safe_model_response
+
+        text = "I'll let you know once you've built the habit — keep going."
+        self.assertEqual(
+            _safe_model_response(text, action_requested=False), text
+        )
+
+    def test_proposal_ritual_without_a_tool_call_is_replaced(self):
+        from app.ai.service import _safe_model_response
+
+        text = (
+            "I haven't changed anything yet. Update 'Portfolio site': "
+            "set its priority to high. Please confirm or reject it below, "
+            "or reply Yes or No."
+        )
+        response = _safe_model_response(
+            text, action_requested=True, tool_called=False
+        )
+        self.assertIn("haven't changed anything yet", response)
+        self.assertNotIn("reply Yes or No", response)
+
+    def test_proposal_ritual_passes_through_when_a_tool_was_called(self):
+        from app.ai.service import _safe_model_response
+
+        text = "I staged that — please confirm or reject it below."
+        self.assertEqual(
+            _safe_model_response(text, action_requested=True, tool_called=True),
+            text,
+        )
+
+    def test_leaked_tool_call_json_is_replaced(self):
+        from app.ai.service import _safe_model_response
+
+        text = (
+            '```json\n{"name": "update_task", '
+            '"arguments": {"task_name": "portfolio website"}}\n```'
+        )
+        for action_requested in (True, False):
+            response = _safe_model_response(text, action_requested=action_requested)
+            self.assertNotIn("update_task", response)
+
+    def test_ordinary_prose_is_not_tool_call_json(self):
+        from app.ai.service import _safe_model_response
+
+        text = "I walked this morning and feel better about the day."
+        self.assertEqual(_safe_model_response(text, action_requested=False), text)

@@ -25,6 +25,7 @@ import CreateTaskScreen from '../screens/CreateTaskScreen';
 import WinLogScreen from '../screens/WinLogScreen';
 import { Ionicons } from '@expo/vector-icons';
 import CountryConfirmScreen from '../screens/CountryConfirmScreen';
+import DeleteAccountScreen from '../screens/DeleteAccountScreen';
 import { useColors } from '../theme/colors';
 
 export type RootStackParamList = {
@@ -32,7 +33,7 @@ export type RootStackParamList = {
   Register: undefined;
   ForgotPassword: undefined;
   ResetPassword: { error?: string } | undefined;
-  CountryConfirm: undefined;
+  CountryConfirm: { current?: string } | undefined;
   ChangePassword: undefined;
   TaskDetail: { taskId: string };
   CreateTask: { taskId?: string; prefilledDate?: string } | undefined;
@@ -41,6 +42,7 @@ export type RootStackParamList = {
   NotificationSettings: undefined;
   CheckInSettings: undefined;
   SecurityPrivacy: undefined;
+  DeleteAccount: undefined;
   HelpSupport: undefined;
   About: undefined;
   Appearance: undefined;
@@ -125,23 +127,22 @@ export default function AppNavigator() {
         component={ChangePasswordScreen}
       />
       <Stack.Screen name="MainTabs" component={MainTabs} />
-      <Stack.Screen name="WinLog" component={WinLogScreen} options={{ headerShown: true, title: "Win Log" }} />
+      <Stack.Screen name="WinLog" component={WinLogScreen} />
       <Stack.Screen name="Profile" component={ProfileScreen} />
       <Stack.Screen name="NotificationSettings" component={NotificationSettingsScreen} />
       <Stack.Screen name="CheckInSettings" component={CheckInSettingsScreen} />
       <Stack.Screen name="SecurityPrivacy" component={SecurityPrivacyScreen} />
+      <Stack.Screen name="DeleteAccount" component={DeleteAccountScreen} />
       <Stack.Screen name="HelpSupport" component={HelpSupportScreen} />
       <Stack.Screen name="About" component={AboutScreen} />
       <Stack.Screen name="Appearance" component={AppearanceScreen} />
       <Stack.Screen
         name="TaskDetail"
         component={TaskDetailScreen}
-        options={{ headerShown: true, title: 'Task' }}
       />
       <Stack.Screen
         name="CreateTask"
         component={CreateTaskScreen}
-        options={{ headerShown: true, title: 'Create Task' }}
       />
       <Stack.Screen
         name="CheckIn"

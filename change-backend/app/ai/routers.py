@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.users.dependencies import get_current_user
 from app.users.models import User
+from app.users.security import limiter
 from app.ai.schemas import (
     ChatRequest,
     ChatResponse,
@@ -17,6 +18,7 @@ from app.ai import service
 from app.ai import action_service
 from app.ai import gemini
 from app.memory.policy import ai_processing_allowed
+from app.ai.freshness_service import effective_timezone_name
 from app.ai.prompt_builder import build_system_prompt_for_user
 from app.checkins import service as checkin_service
 from app.ai.errors import AIRequestError, classify_ai_failure
@@ -30,40 +32,66 @@ router = APIRouter(
 logger = logging.getLogger(__name__)
 
 @router.post("/chat", response_model=ChatResponse)
+@limiter.limit("30/minute")
 async def chat_with_ai_route(
     payload: ChatRequest,
     request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    # Capture the id up front: the failure path below rolls back, which
+    # expires ORM attributes, and touching current_user.id afterwards
+    # raises MissingGreenlet instead of refunding (seen live on a 503).
+    user_id = current_user.id
     try:
-        access = await ai_processing_allowed(db, current_user.id)
+        access = await ai_processing_allowed(db, user_id, user=current_user)
         if not access.allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="AI features are turned off for this account",
             )
         replay = await service.get_idempotent_chat_response(
-            db, current_user.id, payload.idempotency_key
+            db, user_id, payload.idempotency_key
         )
         if replay is not None:
             return replay
-        if not await service.check_usage(db, current_user.id):
+        if not await service.consume_usage(db, user_id):
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="Daily AI limit reached",
             )
-        response = await service.handle_chat(
-            db,
-            current_user,
-            payload.message,
-            payload.conversation_id,
-            current_user.last_active_timezone,
-            payload.idempotency_key,
-            request_id=request.state.request_id,
-        )
-        if not response.idempotent_replay:
-            await service.increment_usage(db, current_user.id)
+        try:
+            response = await service.handle_chat(
+                db,
+                current_user,
+                payload.message,
+                payload.conversation_id,
+                current_user.last_active_timezone,
+                payload.idempotency_key,
+                request_id=request.state.request_id,
+            )
+        except Exception:
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            try:
+                await service.refund_usage(db, user_id)
+            except Exception:
+                logger.exception(
+                    "AI usage refund failed request_id=%s",
+                    request.state.request_id,
+                )
+            raise
+        if response.idempotent_replay:
+            # A concurrent duplicate already counted this request.
+            try:
+                await service.refund_usage(db, user_id)
+            except Exception:
+                logger.exception(
+                    "AI usage refund failed request_id=%s",
+                    request.state.request_id,
+                )
         return response
     except (AIRequestError, HTTPException):
         raise
@@ -151,47 +179,48 @@ async def reject_pending_action_route(
 
 
 @router.post("/evening-summary", response_model=ChatResponse)
+@limiter.limit("10/minute")
 async def evening_summary_route(
     request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     try:
-        access = await ai_processing_allowed(db, current_user.id)
+        access = await ai_processing_allowed(db, current_user.id, user=current_user)
         if not access.allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="AI features are turned off for this account",
             )
-        if not await service.check_usage(db, current_user.id):
+        if not await service.consume_usage(db, current_user.id):
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="Daily AI limit reached",
             )
-        status_data = await checkin_service.get_todays_checkin_status(db, current_user)
-        context = (
-            f"Today's check-in status: morning done={status_data['morning_done']}; "
-            f"evening done={status_data['evening_done']}."
-        )
-        system_prompt, _ = await build_system_prompt_for_user(
-            db,
-            current_user.id,
-            "daily_review",
-            "",
-            timezone_name=current_user.last_active_timezone,
-            additional_instructions=(
-                "Give a short, warm, encouraging end-of-day summary in 2-3 sentences. "
-                "Use only the supplied check-in status and recent activity."
-            ),
-        )
-        summary = service.sanitize_assistant_response(
-            await asyncio.to_thread(
-                gemini.generate_response,
-                system_prompt,
-                context_payload=context,
+        async with service.guarded_usage(db, current_user.id):
+            status_data = await checkin_service.get_todays_checkin_status(db, current_user)
+            context = (
+                f"Today's check-in status: morning done={status_data['morning_done']}; "
+                f"evening done={status_data['evening_done']}."
             )
-        )
-        await service.increment_usage(db, current_user.id)
+            system_prompt, _ = await build_system_prompt_for_user(
+                db,
+                current_user.id,
+                "daily_review",
+                "",
+                timezone_name=effective_timezone_name(current_user),
+                additional_instructions=(
+                    "Give a short, warm, encouraging end-of-day summary in 2-3 sentences. "
+                    "Use only the supplied check-in status and recent activity."
+                ),
+            )
+            summary = service.sanitize_assistant_response(
+                await asyncio.to_thread(
+                    gemini.generate_response,
+                    system_prompt,
+                    context_payload=context,
+                )
+            )
     except (AIRequestError, HTTPException):
         raise
     except Exception as error:

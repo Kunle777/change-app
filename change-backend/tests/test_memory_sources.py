@@ -12,6 +12,7 @@ os.environ.setdefault(
 
 from app.memory import indexer
 from app.memory.config import EMBEDDING_DIM
+from app.memory.policy import MemoryAccess
 from app.memory.sources import (
     check_in_texts,
     is_indexable_user_message,
@@ -40,6 +41,11 @@ class MemorySourceTests(unittest.IsolatedAsyncioTestCase):
             celery_app.conf.beat_schedule["sweep-memory-index"]["task"],
             "app.memory.tasks.sweep_memory_index_job",
         )
+
+    def test_celery_results_expire(self):
+        from celery_app import celery_app
+
+        self.assertEqual(celery_app.conf.result_expires, 3600)
 
     def test_checkin_text_uses_user_fields_and_mood_label(self):
         text = check_in_texts(
@@ -108,7 +114,7 @@ class MemorySourceTests(unittest.IsolatedAsyncioTestCase):
     async def test_false_ai_entitlement_disables_embedding(self):
         db = SimpleNamespace(
             execute=AsyncMock(
-                return_value=SimpleNamespace(first=Mock(return_value=(True, False)))
+                return_value=SimpleNamespace(first=Mock(return_value=(True, False, True)))
             )
         )
         user_id = uuid.uuid4()
@@ -147,7 +153,7 @@ class MemorySourceTests(unittest.IsolatedAsyncioTestCase):
         db = SimpleNamespace(
             execute=AsyncMock(
                 side_effect=[
-                    SimpleNamespace(first=Mock(return_value=(True, True))),
+                    SimpleNamespace(first=Mock(return_value=(True, True, True))),
                     SimpleNamespace(all=Mock(return_value=[])),
                     SimpleNamespace(rowcount=0),
                     SimpleNamespace(rowcount=1),
@@ -169,7 +175,7 @@ class MemorySourceTests(unittest.IsolatedAsyncioTestCase):
         ), patch.object(
             indexer,
             "_lock_ai_allowed",
-            new=AsyncMock(return_value=True),
+            new=AsyncMock(return_value=MemoryAccess(True, "ok")),
         ), patch.object(
             indexer,
             "embed_texts",

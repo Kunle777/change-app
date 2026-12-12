@@ -51,9 +51,12 @@
     "react-native-worklets": "0.10.0"
   },
   "devDependencies": {
+    "@types/jest": "^30.0.0",
     "@types/react": "~19.2.2",
     "cross-env": "^10.1.0",
+    "jest": "^30.5.2",
     "react-native-svg-transformer": "^1.5.3",
+    "ts-jest": "^29.4.15",
     "typescript": "~6.0.3"
   },
   "scripts": {
@@ -66,6 +69,7 @@
     "dev:clear": "expo start --dev-client -c",
     "web": "expo start --web",
     "typecheck": "tsc --noEmit -p .",
+    "test": "jest",
     "android:usb": "adb reverse tcp:8081 tcp:8081 && expo start --dev-client",
     "lint": "expo lint"
   },

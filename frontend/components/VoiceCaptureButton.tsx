@@ -12,9 +12,10 @@ import { useColors } from '../theme/colors';
 type Props = {
   onTranscript: (text: string) => void;
   onFinalTranscript?: (text: string) => void;
+  onError?: () => void;
 };
 
-export default function VoiceCaptureButton({ onTranscript, onFinalTranscript }: Props) {
+export default function VoiceCaptureButton({ onTranscript, onFinalTranscript, onError }: Props) {
   const colors = useColors();
   const [isListening, setIsListening] = useState(false);
 
@@ -37,6 +38,7 @@ export default function VoiceCaptureButton({ onTranscript, onFinalTranscript }: 
   useSpeechRecognitionEvent('error', (event) => {
     console.warn('Speech recognition error:', event.error, event.message);
     setIsListening(false);
+    onError?.();
   });
 
   async function handlePress() {

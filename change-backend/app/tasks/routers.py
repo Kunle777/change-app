@@ -1,5 +1,5 @@
 import uuid
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +22,9 @@ from app.ai.safe_text import redact_internal_identifiers
 from app.tasks.task_event_service import log_task_event
 from app.ai import service as ai_service
 from app.tasks.voice_parse import parse_voice_task
+from app.memory.policy import ai_processing_allowed
+from app.ai.freshness_service import effective_timezone_name
+from app.users.security import limiter
 from pydantic import BaseModel, Field
 from datetime import date, datetime
 from typing import Literal, Any
@@ -79,17 +82,23 @@ class ClientTaskEventRequest(BaseModel):
 
 
 @router.post("/parse-voice")
+@limiter.limit("20/minute")
 async def parse_voice_task_route(
     payload: VoiceParseRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    try:
-        await ai_service.check_usage(db, current_user.id)
-    except ValueError as error:
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(error))
-    result = await parse_voice_task(payload.transcript, payload.today)
-    await ai_service.increment_usage(db, current_user.id)
+    access = await ai_processing_allowed(db, current_user.id, user=current_user)
+    if not access.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="AI features are turned off for this account",
+        )
+    if not await ai_service.consume_usage(db, current_user.id):
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Daily AI limit reached")
+    async with ai_service.guarded_usage(db, current_user.id):
+        result = await parse_voice_task(payload.transcript, payload.today)
     if isinstance(result.get("title"), str):
         result["title"] = redact_internal_identifiers(result["title"])
     return result
@@ -261,6 +270,7 @@ async def snooze_task_route(
         task_id,
         current_user.id,
         payload.snoozed_until if payload else None,
+        effective_timezone_name(current_user),
     )
     if result is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
@@ -313,20 +323,32 @@ async def record_client_task_event_route(
     return {"accepted": True}
 
 @router.post("/{task_id}/breakdown", response_model=list[str])
+@limiter.limit("20/minute")
 async def breakdown_task_route(
     task_id: str,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     task_id = await _resolve_task_id(task_id, db, current_user.id)
-    await ai_service.check_usage(db, current_user.id)
+    access = await ai_processing_allowed(db, current_user.id, user=current_user)
+    if not access.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="AI features are turned off for this account",
+        )
+    if not await ai_service.consume_usage(db, current_user.id):
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Daily AI limit reached")
 
-    try:
-        steps = await service.breakdown_task(db, task_id, current_user.id)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+    async with ai_service.guarded_usage(db, current_user.id):
+        try:
+            steps = await service.breakdown_task(
+                db, task_id, current_user.id,
+                effective_timezone_name(current_user),
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
 
-    await ai_service.increment_usage(db, current_user.id)
     return steps
 
 @router.patch("/{task_id}/reschedule", response_model=TaskResponse)

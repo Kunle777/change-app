@@ -1,10 +1,16 @@
+import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import AsyncSessionLocal
+from app.db_context import set_request_user
 
 from app.ai.behavior import (
     BehaviorFacts,
@@ -19,6 +25,7 @@ from app.ai.checkin_context import (
 )
 from app.ai.freshness_service import DataFreshness, compute_data_freshness, resolve_user_timezone
 from app.ai.intent_router import SourcePlan, detect_intent, is_action_request, plan_sources
+from app.ai.progress_context import ProgressFacts, load_progress_facts
 from app.ai.prompt_builder import build_system_prompt
 from app.ai.tool_policy import decide_tools
 from app.ai.context_budget import Block, fit_blocks, omission_note
@@ -26,7 +33,7 @@ from app.ai.task_context import (
     TaskFacts,
     TaskGroup,
     is_historical_task_question,
-    load_open_task_titles,
+    load_open_tasks,
     load_task_facts,
     load_task_history_facts,
     render_groups,
@@ -68,6 +75,7 @@ class CoachingContext:
     context_used: str = ""
     context_payload: str = ""
     conversation_id: UUID | None = None
+    progress: ProgressFacts = field(default_factory=lambda: ProgressFacts("not_needed"))
 
 
 def _history_lines(turns: list[AIInteraction]) -> list[dict]:
@@ -105,6 +113,7 @@ def _retrieval_status_line(
     behavior: BehaviorFacts,
     checkins: CheckInFacts | None = None,
     historical_tasks: str = "not_needed",
+    progress: ProgressFacts | None = None,
 ) -> str:
     parts = [
         f"saved_entries={memory.state}",
@@ -112,6 +121,7 @@ def _retrieval_status_line(
         f"behavior={behavior.state}",
         f"checkins={checkins.state if checkins else 'not_needed'}",
         f"historical_tasks={historical_tasks}",
+        f"progress={progress.state if progress else 'not_needed'}",
     ]
     return "Context source status: " + ", ".join(parts) + "."
 
@@ -188,6 +198,61 @@ def _assemble_task_section(
     return "\n\n".join(blocks) if blocks else "No structured ELVYN task data was selected for this message."
 
 
+@asynccontextmanager
+async def _branch_session(user_id: UUID) -> AsyncIterator[AsyncSession]:
+    """One stamped session for a single concurrent read branch.
+
+    Each branch owns its session exclusively: it is stamped with the
+    requesting user before the loader runs and closed when the branch
+    finishes, fails, or is cancelled. The ContextVar holding the user is
+    task-local, so stamps cannot leak across branches.
+    """
+    async with AsyncSessionLocal() as session:
+        await set_request_user(session, user_id)
+        yield session
+
+
+async def _run_branch(owner_id: UUID, loader, *args, **kwargs):
+    async with _branch_session(owner_id) as session:
+        return await loader(session, *args, **kwargs)
+
+
+async def _gather_branches(owner_id: UUID, jobs: list) -> dict:
+    """Run independent read branches concurrently; map each name to its result.
+
+    Every branch runs to completion or its own error so sessions always
+    close; afterwards the first error in job order is re-raised, which
+    preserves the sequential failure semantics exactly.
+    """
+    if not jobs:
+        return {}
+    results = await asyncio.gather(
+        *(_run_branch(owner_id, loader, *args, **kwargs) for _, loader, args, kwargs in jobs),
+        return_exceptions=True,
+    )
+    gathered: dict = {}
+    first_error: BaseException | None = None
+    for (name, _, _, _), result in zip(jobs, results):
+        if isinstance(result, BaseException):
+            if first_error is None:
+                first_error = result
+        else:
+            gathered[name] = result
+    if first_error is not None:
+        raise first_error
+    return gathered
+
+
+async def _load_turns_lenient(
+    db: AsyncSession, user_id: UUID, conversation_id: UUID
+) -> list[AIInteraction]:
+    try:
+        return await load_recent_turns(db, user_id, conversation_id)
+    except Exception:
+        logger.warning("Failed to load conversation history", exc_info=True)
+        return []
+
+
 async def assemble_coaching_context(
     db: AsyncSession,
     *,
@@ -196,18 +261,35 @@ async def assemble_coaching_context(
     conversation_id: UUID,
     timezone_name: str | None = None,
     additional_instructions: str | None = None,
+    preloaded_turns: list[AIInteraction] | None = None,
 ) -> CoachingContext:
     intent = detect_intent(message)
-    titles = [] if intent == "out_of_scope" else await load_open_task_titles(db, user_id)
     user_timezone = await resolve_user_timezone(db, user_id, timezone_name)
     local_date = datetime.now(user_timezone).date().isoformat()
-    freshness = await compute_data_freshness(db, user_id, user_timezone.key)
+
+    # Wave 1: reads that depend on nothing but the request itself.
+    direct_checkin = is_direct_checkin_question(message)
+    wave1_jobs = []
+    if intent != "out_of_scope":
+        wave1_jobs.append(("open_tasks", load_open_tasks, (user_id,), {}))
+    wave1_jobs.append(("freshness", compute_data_freshness, (user_id, user_timezone.key), {}))
+    if preloaded_turns is None:
+        wave1_jobs.append(("turns", _load_turns_lenient, (user_id, conversation_id), {}))
+    if direct_checkin:
+        wave1_jobs.append(
+            ("checkins", load_checkin_facts, (user_id, message, timezone_name), {})
+        )
+    wave1 = await _gather_branches(user_id, wave1_jobs)
+    open_tasks = wave1.get("open_tasks")
+    titles = [task.title for task in open_tasks if task.title] if open_tasks else []
+    freshness = wave1["freshness"]
+    checkins = wave1.get("checkins", CheckInFacts("not_needed", ""))
 
     turns: list[AIInteraction] = []
-    try:
-        turns = await load_recent_turns(db, user_id, conversation_id)
-    except Exception:
-        logger.warning("Failed to load conversation history", exc_info=True)
+    if preloaded_turns is not None:
+        turns = preloaded_turns
+    else:
+        turns = wave1.get("turns", [])
     history = _history_lines(turns)
     history_ids = [turn.id for turn in turns]
     previous_question = turns[-1].question if turns else None
@@ -226,29 +308,64 @@ async def assemble_coaching_context(
         previous_response=previous_response,
     )
 
-    tasks = TaskFacts("not_needed", "")
-    historical_task_state = "not_needed"
-    behavior = BehaviorFacts("not_needed", "")
-    memory = RetrievalResult("not_needed")
-    checkins = CheckInFacts("not_needed", "")
-    direct_checkin = is_direct_checkin_question(message)
-    if direct_checkin:
-        checkins = await load_checkin_facts(
-            db, user_id, message, timezone_name
-        )
-
+    # Wave 2: reads that depend on the plan. Branches the plan does not
+    # need are never started, exactly as the sequential version skipped them.
+    wave2_jobs = []
     if plan.need_tasks or plan.need_events:
-        tasks = await load_task_facts(
-            db,
-            user_id,
-            need_tasks=plan.need_tasks,
-            need_events=plan.need_events,
-            timezone_name=timezone_name,
+        wave2_jobs.append(
+            (
+                "tasks",
+                load_task_facts,
+                (user_id,),
+                {
+                    "need_tasks": plan.need_tasks,
+                    "need_events": plan.need_events,
+                    "timezone_name": timezone_name,
+                    "prefetched_open": open_tasks,
+                },
+            )
         )
     if plan.need_tasks and is_historical_task_question(message):
-        historical = await load_task_history_facts(
-            db, user_id, message, timezone_name
+        wave2_jobs.append(
+            ("task_history", load_task_history_facts, (user_id, message, timezone_name), {})
         )
+    if plan.need_behavior:
+        wave2_jobs.append(
+            (
+                "behavior",
+                load_behavior_observations,
+                (user_id,),
+                {"needed": True, "timezone_name": timezone_name},
+            )
+        )
+    if plan.need_progress:
+        wave2_jobs.append(
+            ("progress", load_progress_facts, (user_id,), {"needed": True})
+        )
+    if plan.need_memory and not direct_checkin:
+        wave2_jobs.append(
+            (
+                "memory",
+                retrieve_memories,
+                (),
+                {
+                    "user_id": user_id,
+                    "question": message,
+                    "intent": intent,
+                    "previous_question": previous_question,
+                    "tz_name": timezone_name,
+                    "needed": True,
+                    "source_types": plan.memory_source_types,
+                    "exclude_source_ids": history_ids,
+                },
+            )
+        )
+    wave2 = await _gather_branches(user_id, wave2_jobs)
+
+    tasks = wave2.get("tasks", TaskFacts("not_needed", ""))
+    historical_task_state = "not_needed"
+    if "task_history" in wave2:
+        historical = wave2["task_history"]
         historical_task_state = historical.state
         if historical.groups:
             tasks.groups.extend(historical.groups)
@@ -261,39 +378,24 @@ async def assemble_coaching_context(
                     [],
                 )
             )
-    if plan.need_behavior:
-        behavior = await load_behavior_observations(
-            db, user_id, needed=True, timezone_name=timezone_name
-        )
-        if behavior.state == "found" and behavior.observations:
-            # Don't bring up the same task twice in a row; the coach shouldn't nag.
-            recent_replies = [turn["response"] for turn in history[-2:]]
-            fresh = drop_recently_mentioned(behavior.observations, recent_replies)
-            if len(fresh) != len(behavior.observations):
-                behavior = BehaviorFacts(
-                    "found" if fresh else "none_found",
-                    render_observations(fresh)
-                    if fresh
-                    else "Behavioral observations: nothing new to raise beyond what was "
-                    "already discussed in this conversation.",
-                    len(fresh),
-                    fresh,
-                )
+    behavior = wave2.get("behavior", BehaviorFacts("not_needed", ""))
+    if behavior.state == "found" and behavior.observations:
+        # Don't bring up the same task twice in a row; the coach shouldn't nag.
+        recent_replies = [turn["response"] for turn in history[-2:]]
+        fresh = drop_recently_mentioned(behavior.observations, recent_replies)
+        if len(fresh) != len(behavior.observations):
+            behavior = BehaviorFacts(
+                "found" if fresh else "none_found",
+                render_observations(fresh)
+                if fresh
+                else "Behavioral observations: nothing new to raise beyond what was "
+                "already discussed in this conversation.",
+                len(fresh),
+                fresh,
+            )
 
-    if plan.need_memory and not direct_checkin:
-        memory = await retrieve_memories(
-            db,
-            user_id=user_id,
-            question=message,
-            intent=intent,
-            previous_question=previous_question,
-            tz_name=timezone_name,
-            needed=True,
-            source_types=plan.memory_source_types,
-            exclude_source_ids=history_ids,
-        )
-    else:
-        memory = RetrievalResult("not_needed")
+    progress = wave2.get("progress", ProgressFacts("not_needed"))
+    memory = wave2.get("memory", RetrievalResult("not_needed"))
 
     logger.info(
         "coaching context: intent=%s memory=%s tasks=%s behavior=%s",
@@ -319,11 +421,13 @@ async def assemble_coaching_context(
     structured = _assemble_task_section(tasks, behavior, tasks_prompt)
     if checkins.prompt:
         structured = f"{structured}\n\n{checkins.prompt}"
+    if progress.prompt:
+        structured = f"{structured}\n\n{progress.prompt}"
     if note:
         structured = f"{structured}\n\n{note}"
     extra = memory_prompt_section(memory, tz_name=timezone_name)
     status = _retrieval_status_line(
-        memory, tasks, behavior, checkins, historical_task_state
+        memory, tasks, behavior, checkins, historical_task_state, progress
     )
     context_payload = "\n\n".join(
         part for part in (structured, extra) if part
@@ -358,4 +462,5 @@ async def assemble_coaching_context(
         context_used=context_used,
         context_payload=context_payload,
         conversation_id=conversation_id,
+        progress=progress,
     )

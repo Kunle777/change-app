@@ -18,12 +18,9 @@ load_dotenv(dotenv_path=backend_dir / ".env")
 # access to the values within the .ini file in use.
 config = context.config
 
-raw_db_url = os.getenv("DATABASE_URL") or os.getenv("SUPABASE_DB_URL")
-if not raw_db_url:
-    raise RuntimeError(
-        "DATABASE_URL or SUPABASE_DB_URL must be set before running Alembic. "
-        "Add it to change-backend/.env or your shell environment."
-    )
+from app.database import get_migration_url as _get_migration_url
+
+raw_db_url = _get_migration_url()
 
 # Alembic runs migrations synchronously — strip the async driver if present
 if "+asyncpg" in raw_db_url:

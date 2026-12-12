@@ -261,6 +261,7 @@ class SnoozeTaskDueDateTests(unittest.IsolatedAsyncioTestCase):
         db = SimpleNamespace(
             execute=AsyncMock(return_value=tz_result),
             commit=AsyncMock(),
+            flush=AsyncMock(),
             refresh=AsyncMock(),
         )
         return db

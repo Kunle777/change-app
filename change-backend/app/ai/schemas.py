@@ -31,6 +31,7 @@ class ChatResponse(BaseModel):
     conversation_id: UUID | None = None
     pending_action_id: str | None = None
     pending_action_summary: str | None = None
+    pending_action_kind: str | None = None
     resolved_action_id: str | None = None
     resolved_action_status: str | None = None
     idempotent_replay: bool = Field(default=False, exclude=True)
@@ -63,3 +64,5 @@ class PendingActionSummary(BaseModel):
     summary: str
     expires_at: datetime
     status: str
+    tool_name: str
+    result_title: str | None = None

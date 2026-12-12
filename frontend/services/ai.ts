@@ -13,7 +13,14 @@ export type ChatConversationTurn = {
   resolved_action_status: string | null;
 };
 export type ChatConversationDetail = ChatConversation & { messages: ChatConversationTurn[] };
-export type PendingChatAction = { id: string; summary: string; expires_at: string; status: string };
+export type PendingChatAction = {
+  id: string;
+  summary: string;
+  expires_at: string;
+  status: string;
+  tool_name: string;
+  result_title: string | null;
+};
 
 export class AIClientError extends Error {
   constructor(
@@ -37,6 +44,8 @@ const AI_ERROR_MESSAGES: Record<string, string> = {
   invalid_model_response: "Elvyn couldn't form a reliable response. Please try asking another way.",
   backend_error: "Elvyn couldn't complete that request. Please try again.",
   app_usage_limit: "You've reached today's Elvyn message limit. Please try again tomorrow.",
+  rate_limited: 'Elvyn is handling a lot of requests right now. Please wait a moment and try again.',
+  ai_disabled: 'AI features are turned off for this account. Turn on AI processing in Security & Privacy to continue.',
 };
 
 function friendlyAIError(code: string, requestId?: string) {
@@ -74,16 +83,22 @@ export async function sendChatMessage(
     const requestId = response.headers.get('x-request-id') ?? undefined;
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
+      const detail = typeof body.detail === 'string' ? body.detail : null;
       const code = typeof body.code === 'string'
         ? body.code
         : response.status === 429
           ? 'app_usage_limit'
-          : 'backend_error';
-      throw new AIClientError(
-        code,
-        friendlyAIError(code, body.request_id ?? requestId),
-        body.request_id ?? requestId,
-      );
+          : response.status === 403
+            ? 'ai_disabled'
+            : 'backend_error';
+      // Actionable server detail ("Message too long.", "Conversation not
+      // found.") wins over the generic fallback when no code matched.
+      const message = code === 'backend_error' && detail
+        ? (body.request_id ?? requestId)
+          ? `${detail} (Reference: ${body.request_id ?? requestId})`
+          : detail
+        : friendlyAIError(code, body.request_id ?? requestId);
+      throw new AIClientError(code, message, body.request_id ?? requestId);
     }
     return response.json();
   } catch (error) {

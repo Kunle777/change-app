@@ -1,5 +1,5 @@
 import { getAuthHeader } from './supabase';
-import { API_BASE_URL } from './api'; // your existing runtime base-URL detector
+import { API_BASE_URL } from './api';
 
 //connects to the backend
 //function to get morning checkin from the backend

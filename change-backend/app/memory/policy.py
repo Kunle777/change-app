@@ -6,38 +6,97 @@ from sqlalchemy import text
 @dataclass(frozen=True)
 class MemoryAccess:
     allowed: bool
-    reason: str  # ok | no_user | ai_disabled | memory_off
+    reason: str  # ok | no_user | ai_disabled | memory_off | consent_off
 
 
-async def ai_processing_allowed(db, user_id) -> MemoryAccess:
-    """Whether the account may call the AI coach. Missing entitlements default to allowed."""
+def _decide_ai(consent, ai_on) -> MemoryAccess:
+    if ai_on is False:
+        return MemoryAccess(False, "ai_disabled")
+    if not consent:
+        return MemoryAccess(False, "consent_off")
+    return MemoryAccess(True, "ok")
+
+
+def decide_memory(memory_on, ai_on, consent) -> MemoryAccess:
+    """Shared row mapping for memory_access and the indexer's locking re-check."""
+    if ai_on is False:
+        return MemoryAccess(False, "ai_disabled")
+    if not memory_on:
+        return MemoryAccess(False, "memory_off")
+    if not consent:
+        return MemoryAccess(False, "consent_off")
+    return MemoryAccess(True, "ok")
+
+
+async def ai_processing_allowed(db, user_id, user=None) -> MemoryAccess:
+    """Whether the account may run AI processing (model or embedding calls).
+
+    Requires explicit user consent AND a plan entitlement. Missing
+    entitlements default to allowed; missing consent never does.
+    Pass the authenticated user to decide from the preloaded row with
+    no extra query; otherwise the lookup runs as before.
+    """
+    if user is not None and hasattr(user, "feature_ai_enabled"):
+        return _decide_ai(user.ai_processing_enabled, user.feature_ai_enabled)
     row = (await db.execute(text(
-        "SELECT f.ai_enabled FROM users u "
+        "SELECT u.ai_processing_enabled, f.ai_enabled FROM users u "
         "LEFT JOIN feature_entitlements f ON f.user_id = u.id "
         "WHERE u.id = :u"
     ), {"u": user_id})).first()
     if row is None:
         return MemoryAccess(False, "no_user")
-    if row[0] is False:
-        return MemoryAccess(False, "ai_disabled")
-    return MemoryAccess(True, "ok")
+    consent, ai_on = row
+    return _decide_ai(consent, ai_on)
 
 
-async def memory_access(db, user_id) -> MemoryAccess:
-    """The single permission decision for indexing, search, and browse."""
+async def combined_access(db, user_id, user=None) -> tuple[MemoryAccess, MemoryAccess]:
+    """Memory and AI-processing decisions from one consent lookup.
+
+    Applies exactly the memory_access() and ai_processing_allowed() rules;
+    the settings endpoint uses this so one request costs one round trip.
+    Pass the authenticated user to decide with no extra query at all.
+    """
+    if user is not None and hasattr(user, "feature_ai_enabled"):
+        return (
+            decide_memory(
+                user.personal_memory_enabled,
+                user.feature_ai_enabled,
+                user.ai_processing_enabled,
+            ),
+            _decide_ai(user.ai_processing_enabled, user.feature_ai_enabled),
+        )
     row = (await db.execute(text(
-        "SELECT u.personal_memory_enabled, f.ai_enabled "
+        "SELECT u.personal_memory_enabled, f.ai_enabled, u.ai_processing_enabled "
+        "FROM users u LEFT JOIN feature_entitlements f ON f.user_id = u.id "
+        "WHERE u.id = :u"
+    ), {"u": user_id})).first()
+    if row is None:
+        return MemoryAccess(False, "no_user"), MemoryAccess(False, "no_user")
+    memory_on, ai_on, consent = row
+    return decide_memory(memory_on, ai_on, consent), _decide_ai(consent, ai_on)
+
+
+async def memory_access(db, user_id, user=None) -> MemoryAccess:
+    """The single permission decision for indexing, search, and browse.
+
+    Derived memory requires personal-memory opt-in AND AI processing
+    permission (explicit consent plus entitlement). Pass the
+    authenticated user to decide with no extra query.
+    """
+    if user is not None and hasattr(user, "feature_ai_enabled"):
+        return decide_memory(
+            user.personal_memory_enabled,
+            user.feature_ai_enabled,
+            user.ai_processing_enabled,
+        )
+    row = (await db.execute(text(
+        "SELECT u.personal_memory_enabled, f.ai_enabled, u.ai_processing_enabled "
         "FROM users u LEFT JOIN feature_entitlements f ON f.user_id = u.id "
         "WHERE u.id = :u"
     ), {"u": user_id})).first()
     if row is None:
         return MemoryAccess(False, "no_user")
-    memory_on, ai_on = row
-    if ai_on is False:
-        return MemoryAccess(False, "ai_disabled")
-    if not memory_on:
-        return MemoryAccess(False, "memory_off")
-    return MemoryAccess(True, "ok")
+    return decide_memory(*row)
 
 
 async def purge_user_memory(db, user_id) -> int:
@@ -56,3 +115,13 @@ async def set_personal_memory(db, user_id, enabled: bool) -> dict:
     purged = 0 if enabled else await purge_user_memory(db, user_id)
     await db.commit()
     return {"enabled": enabled, "purged": purged}
+
+
+async def set_ai_processing(db, user_id, enabled: bool) -> dict:
+    """Turn AI processing on or off. Never deletes chunks or original content."""
+    await db.execute(
+        text("UPDATE users SET ai_processing_enabled = :enabled WHERE id = :u"),
+        {"enabled": enabled, "u": user_id},
+    )
+    await db.commit()
+    return {"ai_processing": enabled}

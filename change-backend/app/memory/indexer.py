@@ -11,7 +11,7 @@ from app.memory.sources import CONVERSATION_SOURCE, DURABLE_USER_STATEMENT_SQL
 from app.memory.config import EMBEDDING_DIM, EMBEDDING_MODEL
 from app.memory.embedding import embed_texts
 from app.memory.models import MemoryChunk
-from app.memory.policy import memory_access
+from app.memory.policy import MemoryAccess, decide_memory, memory_access
 from app.memory.service import (
     content_hash,
     delete_source_chunks,
@@ -28,18 +28,21 @@ async def ai_allowed(db: AsyncSession, user_id: uuid.UUID) -> bool:
     return (await memory_access(db, user_id)).allowed
 
 
-async def _lock_ai_allowed(db: AsyncSession, user_id: uuid.UUID) -> bool:
+async def _lock_ai_allowed(db: AsyncSession, user_id: uuid.UUID) -> MemoryAccess:
     row = (
         await db.execute(
             text(
-                "SELECT u.personal_memory_enabled, fe.ai_enabled FROM users u "
+                "SELECT u.personal_memory_enabled, fe.ai_enabled, u.ai_processing_enabled "
+                "FROM users u "
                 "LEFT JOIN feature_entitlements fe ON fe.user_id = u.id "
                 "WHERE u.id = :user_id FOR SHARE"
             ),
             {"user_id": user_id},
         )
     ).first()
-    return bool(row and row[0] and row[1] is not False)
+    if row is None:
+        return MemoryAccess(False, "no_user")
+    return decide_memory(*row)
 
 
 async def _delete_user_chunks(db: AsyncSession, user_id: uuid.UUID) -> int:
@@ -57,7 +60,13 @@ async def index_source(
     source_id: uuid.UUID,
     user_id: uuid.UUID,
 ) -> int:
-    if not await ai_allowed(db, user_id):
+    access = await memory_access(db, user_id)
+    if not access.allowed:
+        if access.reason == "consent_off":
+            logger.info(
+                "Memory indexing skipped: AI processing consent is off; existing chunks kept"
+            )
+            return 0
         logger.info(
             "Memory indexing skipped because AI is disabled or no entitlement exists"
         )
@@ -116,8 +125,10 @@ async def index_source(
         if len(vectors) != len(to_embed):
             raise ValueError("Embedding response count did not match pending memory chunks")
 
-        if not await _lock_ai_allowed(db, user_id):
-            await _delete_user_chunks(db, user_id)
+        locked = await _lock_ai_allowed(db, user_id)
+        if not locked.allowed:
+            if locked.reason != "consent_off":
+                await _delete_user_chunks(db, user_id)
             await db.commit()
             return 0
 
@@ -185,7 +196,7 @@ def _ai_enabled_for(table_name: str):
     return text(
         "EXISTS (SELECT 1 FROM users u LEFT JOIN feature_entitlements fe ON fe.user_id = u.id "
         f"WHERE u.id = {table_name}.user_id AND u.personal_memory_enabled IS TRUE "
-        "AND COALESCE(fe.ai_enabled, TRUE) IS TRUE)"
+        "AND COALESCE(fe.ai_enabled, TRUE) IS TRUE AND u.ai_processing_enabled IS TRUE)"
     )
 
 
@@ -238,6 +249,7 @@ async def reembed_stale_model_chunks(
                 "WHERE mc.embedding_model <> :model "
                 "AND u.personal_memory_enabled IS TRUE "
                 "AND COALESCE(fe.ai_enabled, TRUE) IS TRUE "
+                "AND u.ai_processing_enabled IS TRUE "
                 "ORDER BY mc.created_at LIMIT :limit"
             ),
             {"model": EMBEDDING_MODEL, "limit": limit},

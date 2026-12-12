@@ -1,0 +1,189 @@
+import importlib.util
+import os
+import re
+import unittest
+
+VERSIONS_DIR = os.path.join(os.path.dirname(__file__), "..", "alembic", "versions")
+REPLACEMENT = os.path.join(
+    VERSIONS_DIR, "9f3c2b7a41de_purge_memory_on_personal_memory_disable.py"
+)
+MERGE = os.path.join(
+    VERSIONS_DIR, "940c8deb1275_merge_production_and_local_heads.py"
+)
+
+
+def _load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _parse_graph():
+    revisions = {}
+    for name in os.listdir(VERSIONS_DIR):
+        if not name.endswith(".py"):
+            continue
+        with open(os.path.join(VERSIONS_DIR, name), encoding="utf-8") as handle:
+            content = handle.read()
+        revision = re.search(r"^revision[^=]*=\s*[\"']([^\"']+)", content, re.M)
+        if revision is None:
+            continue
+        downs = set()
+        for match in re.finditer(
+            r"^down_revision[^=]*=\s*(\([^)]*\)|[\"'][^\"']*[\"']|None)",
+            content,
+            re.M,
+        ):
+            downs.update(re.findall(r"[\"']([0-9a-z_]+)[\"']", match.group(1)))
+        downs.discard("None")
+        revisions[revision.group(1)] = downs
+    return revisions
+
+
+class ReconciliationGraphTests(unittest.TestCase):
+    def test_single_head_is_the_policy_fix(self):
+        revisions = _parse_graph()
+        referenced = set()
+        for downs in revisions.values():
+            referenced.update(downs)
+        heads = set(revisions) - referenced
+        self.assertEqual(heads, {"bad3ba06abc1"})
+        self.assertEqual(revisions["bad3ba06abc1"], {"940c8deb1275"})
+
+    def test_merge_remains_reconciliation_point(self):
+        revisions = _parse_graph()
+        self.assertIn("940c8deb1275", revisions)
+        module = _load_module("reconciliation_merge_still", MERGE)
+        self.assertEqual(set(module.down_revision), {"9f3c2b7a41de", "2bc3a4d67e95"})
+
+    def test_graph_has_no_cycles(self):
+        revisions = _parse_graph()
+        visiting = set()
+        done = set()
+
+        def visit(node, stack):
+            if node in done:
+                return
+            self.assertNotIn(node, stack, f"cycle detected at {node}")
+            stack.add(node)
+            for parent in revisions.get(node, ()):
+                if parent in revisions:
+                    visit(parent, stack)
+            stack.discard(node)
+            done.add(node)
+
+        for revision in revisions:
+            visit(revision, set())
+
+    def test_merge_parents_are_production_and_local_tips(self):
+        module = _load_module("reconciliation_merge", MERGE)
+        self.assertEqual(module.revision, "940c8deb1275")
+        self.assertEqual(set(module.down_revision), {"9f3c2b7a41de", "2bc3a4d67e95"})
+
+    def test_local_branch_tip_is_unchanged(self):
+        module = _load_module(
+            "consent_migration_check",
+            os.path.join(VERSIONS_DIR, "94c83df7bae6_add_ai_processing_consent.py"),
+        )
+        self.assertEqual(module.revision, "94c83df7bae6")
+        self.assertEqual(module.down_revision, "b318d2f7c641")
+
+
+class ReplacementMigrationTests(unittest.TestCase):
+    def test_revision_and_parent(self):
+        module = _load_module("replacement_9f3c", REPLACEMENT)
+        self.assertEqual(module.revision, "9f3c2b7a41de")
+        self.assertEqual(module.down_revision, "b318d2f7c641")
+
+    def test_upgrade_reproduces_observed_objects_only(self):
+        import inspect
+
+        module = _load_module("replacement_9f3c_src", REPLACEMENT)
+        source = inspect.getsource(module.upgrade)
+        for fragment in (
+            "purge_memory_chunks_when_memory_disabled",
+            "SECURITY DEFINER",
+            "NEW.personal_memory_enabled IS FALSE",
+            "DELETE FROM public.memory_chunks WHERE user_id = NEW.id",
+            "users_purge_memory_on_memory_disable",
+            "users_purge_memory_on_insert",
+            "CREATE OR REPLACE FUNCTION",
+            "DROP TRIGGER IF EXISTS",
+            "FOR EACH ROW",
+        ):
+            self.assertIn(fragment, source)
+        for forbidden in (
+            "ADD COLUMN",
+            "DROP COLUMN",
+            "CREATE TABLE",
+            "DROP TABLE",
+            "ai_processing_enabled",
+        ):
+            self.assertNotIn(forbidden, source)
+
+    def test_downgrade_refuses_to_destroy_live_behavior(self):
+        module = _load_module("replacement_9f3c_down", REPLACEMENT)
+        with self.assertRaises(RuntimeError):
+            module.downgrade()
+
+    def test_merge_downgrade_is_a_documented_noop(self):
+        module = _load_module("reconciliation_merge_down", MERGE)
+        self.assertIsNone(module.downgrade())
+
+
+FAIL_CLOSED = os.path.join(
+    VERSIONS_DIR, "bad3ba06abc1_fail_closed_owner_policies.py"
+)
+RLS_ORIGINAL = os.path.join(
+    VERSIONS_DIR, "2bc3a4d67e95_enable_rls_owner_policies.py"
+)
+
+
+class FailClosedPolicyTests(unittest.TestCase):
+    def test_revision_and_parent(self):
+        module = _load_module("fail_closed_fix", FAIL_CLOSED)
+        self.assertEqual(module.revision, "bad3ba06abc1")
+        self.assertEqual(module.down_revision, "940c8deb1275")
+
+    def test_covers_exactly_the_original_rls_tables(self):
+        fixed = _load_module("fail_closed_tables", FAIL_CLOSED)
+        original = _load_module("rls_original_tables", RLS_ORIGINAL)
+        self.assertEqual(set(fixed.USER_TABLES), set(original.USER_TABLES))
+        self.assertEqual(len(fixed.USER_TABLES), 14)
+
+    def test_upgrade_has_no_uuid_cast_and_maps_empty_to_null(self):
+        import inspect
+
+        module = _load_module("fail_closed_src", FAIL_CLOSED)
+        upgrade_source = inspect.getsource(module.upgrade)
+        helper_source = inspect.getsource(module._new_expression)
+        self.assertIn("NULLIF(current_setting('app.current_user_id', true), '')", helper_source)
+        self.assertIn("::text =", helper_source)
+        self.assertNotIn("::uuid", upgrade_source)
+        self.assertNotIn("::uuid", helper_source)
+        self.assertIn("DROP POLICY IF EXISTS", upgrade_source)
+        self.assertIn("_owner_access", upgrade_source)
+        for forbidden in (
+            "ENABLE ROW LEVEL SECURITY",
+            "FORCE ROW LEVEL SECURITY",
+            "maintenance_access",
+            "ADD COLUMN",
+            "CREATE TABLE",
+        ):
+            self.assertNotIn(forbidden, upgrade_source)
+
+    def test_downgrade_restores_original_expression(self):
+        import inspect
+
+        module = _load_module("fail_closed_down", FAIL_CLOSED)
+        self.assertIn(
+            "current_setting('app.current_user_id', true)::uuid",
+            module.OLD_OWNER_USING,
+        )
+        source = inspect.getsource(module.downgrade)
+        self.assertIn("OLD_OWNER_USING", source)
+
+
+if __name__ == "__main__":
+    unittest.main()

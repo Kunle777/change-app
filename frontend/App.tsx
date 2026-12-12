@@ -10,6 +10,7 @@ import { clearTaskReminders, reconcileNotifications } from './services/notificat
 import * as Notifications from 'expo-notifications';
 import { recordTaskEvent } from './services/taskEvents';
 import { recordDailyActivity } from './services/activity';
+import { ensureProfile, resetProfileSync } from './services/users';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { StatusBar } from 'expo-status-bar';
 
@@ -68,6 +69,11 @@ function AppContent() {
   useEffect(() => {
     const reconcileIfAuthenticated = async () => {
       const { data, error } = await supabase.auth.getSession();
+      if (!error && data.session) {
+        void ensureProfile().catch((syncError) =>
+          console.warn('Could not sync profile', syncError),
+        );
+      }
       if (Platform.OS !== 'web' && !error && data.session) {
         await reconcileNotifications();
         void recordDailyActivity().catch((activityError) =>
@@ -82,6 +88,7 @@ function AppContent() {
         // Supabase recommends deferring other auth calls until its callback returns.
         setTimeout(() => void reconcileIfAuthenticated(), 0);
       } else if (event === 'SIGNED_OUT') {
+        resetProfileSync();
         if (Platform.OS !== 'web') setTimeout(() => void clearTaskReminders(), 0);
       }
     });

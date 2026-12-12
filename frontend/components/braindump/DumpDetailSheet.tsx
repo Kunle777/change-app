@@ -161,6 +161,12 @@ export default function DumpDetailSheet({
                     marginBottom: 12,
                   }}
                 >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 10 }}>
+                    <Ionicons name="sparkles-outline" size={15} color={colors.primary} style={{ marginRight: 6 }} />
+                    <Text maxFontSizeMultiplier={1.2} style={{ color: colors.primary, fontSize: 12, lineHeight: 16, fontWeight: '700' }}>
+                      Suggested by Elvyn — review before adding
+                    </Text>
+                  </View>
                   {editing ? (
                     <>
                       <Text maxFontSizeMultiplier={1.2} style={{ color: colors.textMuted, fontSize: 12, lineHeight: 16, marginBottom: 4 }}>

@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -71,8 +72,9 @@ async def edit_task_series(
         occurrence.description = edit.description
         occurrence.priority = edit.priority
 
-    await db.commit()
+    await db.flush()
     await db.refresh(task)
+    await db.commit()
     return task
 
 def _utc(dt: datetime | None) -> datetime | None:
@@ -148,8 +150,9 @@ async def create_task(
         event_type=TaskEventType.CREATED,
     )
     if commit:
-        await db.commit()
+        await db.flush()
         await db.refresh(db_task)
+        await db.commit()
     else:
         await db.flush()
     return db_task
@@ -280,8 +283,9 @@ async def update_task(
             },
         )
     if commit:
-        await db.commit()
+        await db.flush()
         await db.refresh(db_task)
+        await db.commit()
     else:
         await db.flush()
     return db_task
@@ -331,13 +335,17 @@ async def snooze_task(
     task_id: uuid.UUID,
     user_id: uuid.UUID,
     snoozed_until: datetime | None = None,
+    timezone_name: str | None = None,
 ):
     db_task = await get_task_by_id(db, task_id, user_id)
     if not db_task:
         return None
 
-    tz_result = await db.execute(select(User.last_active_timezone).where(User.id == user_id))
-    tz_name: str | None = tz_result.scalar_one_or_none()
+    if timezone_name is None:
+        tz_result = await db.execute(select(User.last_active_timezone).where(User.id == user_id))
+        tz_name: str | None = tz_result.scalar_one_or_none()
+    else:
+        tz_name = timezone_name
 
     new_reminder = _utc(snoozed_until) if snoozed_until else datetime.now(timezone.utc) + timedelta(minutes=10)
     db_task.reminder_time = new_reminder
@@ -372,8 +380,9 @@ async def snooze_task(
         event_type=TaskEventType.NOT_NOW,
         metadata={"reminder_time": db_task.reminder_time.isoformat()},
     )
-    await db.commit()
+    await db.flush()
     await db.refresh(db_task)
+    await db.commit()
     return db_task
 
 
@@ -458,7 +467,12 @@ async def get_due_reminders(db: AsyncSession):
     )
     return result.scalars().all()
 
-async def breakdown_task(db: AsyncSession, task_id: uuid.UUID, user_id: uuid.UUID):
+async def breakdown_task(
+    db: AsyncSession,
+    task_id: uuid.UUID,
+    user_id: uuid.UUID,
+    timezone_name: str | None = None,
+):
     task = await get_task_by_id(db, task_id, user_id)
     if task is  None:
         raise ValueError("Task not found ")
@@ -472,6 +486,7 @@ async def breakdown_task(db: AsyncSession, task_id: uuid.UUID, user_id: uuid.UUI
         user_id,
         "task_help",
         "",
+        timezone_name=timezone_name,
         additional_instructions=(
             "Break the supplied task into 3-6 small, concrete, actionable steps. "
             "Respond with only a JSON array of strings, each string one step. "
@@ -479,7 +494,9 @@ async def breakdown_task(db: AsyncSession, task_id: uuid.UUID, user_id: uuid.UUI
         ),
     )
 
-    steps = gemini.generate_structured(prompt, context_payload=context)
+    steps = await asyncio.to_thread(
+        gemini.generate_structured, prompt, context_payload=context
+    )
     return [redact_internal_identifiers(str(step)) for step in steps]
 
 async def get_completed_recurring_tasks(db: AsyncSession):
@@ -554,8 +571,9 @@ async def reschedule_task(
                 "new_due": task.due_date.isoformat() if task.due_date else None,
             },
         )
-    await db.commit()
+    await db.flush()
     await db.refresh(task)
+    await db.commit()
     return task
 
 async def cancel_task(
@@ -579,8 +597,9 @@ async def cancel_task(
             event_type=TaskEventType.CANCELLED,
         )
     if commit:
-        await db.commit()
+        await db.flush()
         await db.refresh(task)
+        await db.commit()
     else:
         await db.flush()
     return task

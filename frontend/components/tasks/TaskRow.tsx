@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { Animated, View, Text, TouchableOpacity } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import type { ReactNode } from 'react';
 import type { StyleProp, TextProps, TextStyle } from 'react-native';
 import { Task } from '../../types/task';
@@ -86,13 +87,9 @@ export default function TaskRow({ task, onPress, onToggleComplete, onMore, textV
         }}
       >
         {isDone && (
-          <Animated.Text
-            allowFontScaling
-            maxFontSizeMultiplier={textVariant ? 1.2 : undefined}
-            style={{ color: '#fff', fontSize: 14, fontWeight: '800', transform: [{ scale }] }}
-          >
-            ✓
-          </Animated.Text>
+          <Animated.View style={{ transform: [{ scale }] }}>
+            <Ionicons name="checkmark" size={15} color="#fff" />
+          </Animated.View>
         )}
       </TouchableOpacity>
 
@@ -148,11 +145,22 @@ export default function TaskRow({ task, onPress, onToggleComplete, onMore, textV
           {task.reminder_time && (
             <TaskRowText
               variant={textVariant ? 'body' : undefined}
-              style={[textVariant ? null : { fontSize: 12 }, { color: colors.textMuted }]}
+              style={[textVariant ? null : { fontSize: 12 }, { color: colors.textMuted, marginRight: 8 }]}
             >
               {new Date(task.reminder_time).toLocaleTimeString([], {
                 hour: 'numeric',
                 minute: '2-digit',
+              })}
+            </TaskRowText>
+          )}
+          {task.due_date && (
+            <TaskRowText
+              variant={textVariant ? 'body' : undefined}
+              style={[textVariant ? null : { fontSize: 12 }, { color: colors.textMuted }]}
+            >
+              {new Date(task.due_date).toLocaleDateString([], {
+                month: 'short',
+                day: 'numeric',
               })}
             </TaskRowText>
           )}

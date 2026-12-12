@@ -1,8 +1,12 @@
+import uuid
+
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.database import get_db
+from app.db_context import set_request_user
+from app.users.entitlements_models import FeatureEntitlements
 from app.users.security import decode_supabase_token
 from app.users.models import User
 
@@ -24,7 +28,7 @@ async def get_current_user(
 
     try:
         payload = decode_supabase_token(token)
-        user_id = payload.get("sub")
+        user_id = uuid.UUID(str(payload.get("sub")))
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -32,12 +36,26 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
 
-    result = await db.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
-    if user is None:
+    # Declare RLS identity before touching user tables: under row-level
+    # security the profile row itself is only visible to its owner.
+    await set_request_user(db, user_id)
+    # The entitlement rides along so policy checks below never re-query it:
+    # one round trip here replaces a second users+entitlements lookup on
+    # every consent-gated route.
+    result = await db.execute(
+        select(User, FeatureEntitlements.ai_enabled)
+        .outerjoin(
+            FeatureEntitlements, FeatureEntitlements.user_id == User.id
+        )
+        .where(User.id == user_id)
+    )
+    row = result.first()
+    if row is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User profile not found",
         )
-    user.email_from_token = payload.get("email")  
+    user, ai_enabled = row
+    user.email_from_token = payload.get("email")
+    user.feature_ai_enabled = ai_enabled
     return user

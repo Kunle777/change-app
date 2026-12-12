@@ -153,6 +153,8 @@ async def search_chunks(db: AsyncSession, *, user_id: uuid.UUID, query: str,
                         k: int = 5, source_types: Iterable[str] | None = None,
                         since: datetime | None = None,
                         until: datetime | None = None) -> list[dict]:
+    if not 1 <= k <= 100:
+        raise ValueError("k must be between 1 and 100")
     [qvec] = await embed_texts([query], task_type="RETRIEVAL_QUERY")
     return await search_by_vector(db, user_id=user_id, vector=qvec, k=k,
                                   source_types=source_types, since=since, until=until)

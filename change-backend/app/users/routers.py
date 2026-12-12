@@ -1,9 +1,17 @@
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
+from app.db_context import set_request_user
+from app.users.deletion import delete_user_account
 from app.users.models import User
 from app.users.dependencies import get_current_user
+from app.users.security import decode_supabase_token
 from app.users.service import (
     update_fcm_token,
     get_or_create_entitlements,
@@ -14,6 +22,8 @@ from app.users.service import (
 from app.users.schemas import EntitlementsResponse, CountryUpdate, UserProfileResponse
 
 router = APIRouter(prefix="/api", tags=["auth"])
+
+bearer = HTTPBearer(auto_error=False)
 
 
 class FcmTokenUpdate(BaseModel):
@@ -105,3 +115,99 @@ async def get_entitlements(
 @router.get("/users/me", response_model=UserProfileResponse)
 async def get_my_profile(current_user=Depends(get_current_user)):
     return current_user
+
+
+class EnsureProfileRequest(BaseModel):
+    first_name: str | None = Field(default=None, max_length=100)
+
+
+@router.post("/users/ensure", response_model=UserProfileResponse)
+async def ensure_my_profile(
+    payload: EnsureProfileRequest,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    db: AsyncSession = Depends(get_db),
+):
+    """Get-or-create the caller's profile row (idempotent).
+
+    Covers signups whose Supabase-side profile trigger never fired: the
+    first call provisions the row owned by the JWT subject, later calls
+    return it. A supplied first_name is stored on creation and backfills
+    a missing one; it never overwrites an existing name.
+    """
+    if not credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    try:
+        token_payload = decode_supabase_token(credentials.credentials)
+        user_id = uuid.UUID(str(token_payload.get("sub")))
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    await set_request_user(db, user_id)
+    name = (payload.first_name or "").strip()[:100] or None
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if user is not None:
+        if user.first_name is None and name is not None:
+            user.first_name = name
+            await db.commit()
+        return user
+    user = User(id=user_id, first_name=name)
+    db.add(user)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        result = await db.execute(select(User).where(User.id == user_id))
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="User profile not found",
+            )
+    return user
+
+
+@router.delete("/auth/me")
+async def delete_my_account(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete the caller's account and all application data.
+
+    Uses token authentication instead of get_current_user so a repeated
+    request after successful deletion still reports success instead of
+    404. The Supabase Auth identity itself is retained: removing it
+    needs a service-role key the backend does not hold. Outstanding
+    tokens stop working because profile lookup fails; the client must
+    sign out locally and cancel its scheduled notifications.
+    """
+    if not credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    try:
+        payload = decode_supabase_token(credentials.credentials)
+        user_id = uuid.UUID(str(payload.get("sub")))
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    await set_request_user(db, user_id)
+    try:
+        return await delete_user_account(db, user_id)
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Account deletion failed; it is safe to retry",
+        )

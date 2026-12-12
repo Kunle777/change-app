@@ -25,8 +25,9 @@ async def record_daily_activity(db: AsyncSession, user_id, timezone_name: str) -
     if timezone_changed:
         user.last_active_timezone = timezone_name
     if last_active != today or timezone_changed:
-        await db.commit()
+        await db.flush()
         await db.refresh(user)
+        await db.commit()
     return {
         "current_streak": user.current_streak,
         "longest_streak": user.longest_streak,
@@ -49,8 +50,9 @@ async def get_activity_streak(db: AsyncSession, user_id) -> dict:
 async def update_fcm_token(db: AsyncSession, user: User, token: str) -> User:
     user.fcm_token = token
     db.add(user)
-    await db.commit()
+    await db.flush()
     await db.refresh(user)
+    await db.commit()
     return user
 
 
@@ -62,8 +64,9 @@ async def get_or_create_entitlements(db: AsyncSession, user_id) -> FeatureEntitl
     if ent is None:
         ent = FeatureEntitlements(user_id=user_id)
         db.add(ent)
-        await db.commit()
+        await db.flush()
         await db.refresh(ent)
+        await db.commit()
     return ent
 
 
@@ -77,6 +80,7 @@ async def set_country_code(
     user.country_code = country_code
 
     ent = await get_or_create_entitlements(db, user_id)
-    await db.commit()
+    await db.flush()
     await db.refresh(ent)
+    await db.commit()
     return ent

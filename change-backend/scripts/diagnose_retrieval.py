@@ -13,6 +13,7 @@ load_dotenv()
 
 from sqlalchemy import text  # noqa: E402
 from app.database import AsyncSessionLocal  # noqa: E402
+from app.db_context import set_request_user  # noqa: E402
 from app.memory.config import EMBEDDING_MODEL  # noqa: E402
 from app.memory.embedding import embed_texts  # noqa: E402
 from app.memory.retrieval import MIN_SIMILARITY, build_search_query, should_retrieve  # noqa: E402
@@ -32,6 +33,7 @@ async def main():
     now = datetime.now(timezone.utc)
     print(f"configured model = {EMBEDDING_MODEL!r}   threshold = {MIN_SIMILARITY}")
     async with AsyncSessionLocal() as db:
+        await set_request_user(db, USER_ID)
         user_ok = await scalar(db, "SELECT count(*) FROM users WHERE id = :u", u=USER_ID)
         print(f"1. user row exists:         {bool(user_ok)}")
         entitlement = (await db.execute(text(

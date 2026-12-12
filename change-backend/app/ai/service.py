@@ -1,22 +1,26 @@
 import asyncio
+import hashlib
 import logging
 import re
 from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
 
-from sqlalchemy import select
+from contextlib import asynccontextmanager
+
+from sqlalchemy import func, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.checkins import service as checkin_service
 from app.ai.models import AIUsageLog
 from app.ai import gemini
 from app.ai.prompt_builder import build_system_prompt_for_user
-from app.ai.freshness_service import resolve_user_timezone
-from app.ai.context_service import assemble_coaching_context
+from app.ai.freshness_service import DEFAULT_TIMEZONE, resolve_user_timezone
+from app.ai.context_service import assemble_coaching_context, load_recent_turns
 from app.ai.schemas import ChatResponse, ConversationDetail, ConversationSummary, ConversationTurn
 
-from app.ai.models import AIInteraction, Conversation, PendingAction
-from app.ai import action_service
+from app.ai.models import AIInteraction, Conversation, PendingAction, PendingActionStatus
+from app.ai import action_service, tool_executor
 from app.ai.errors import AIRequestError, classify_ai_failure
 from app.ai.safe_text import redact_internal_identifiers
 from app.memory.sources import CONVERSATION_SOURCE, is_indexable_user_message
@@ -31,14 +35,26 @@ _INTERNAL_RESPONSE_MARKER = re.compile(
     r"do not say or imply that you|<saved_entries>",
     re.I,
 )
-_AFFIRMATIVE = re.compile(
-    r"^(yes|yeah|yep|sure|confirm|do it|go ahead|proceed|please do|ok|okay)[.! ]*$",
-    re.I,
-)
-_NEGATIVE = re.compile(
-    r"^(no|nope|reject|cancel|cancel that|never mind|nevermind|don't|do not)[.! ]*$",
-    re.I,
-)
+def _normalize_confirmation_text(message: str) -> str:
+    text = (message or "").casefold()
+    text = re.sub(r"[^\w\s]", " ", text)
+    return " ".join(text.split())
+
+
+# Full-message whitelist: only an entire message that is exactly an approval
+# (or refusal) confirms. "Yes, I like portfolios" never matches, so ordinary
+# conversation cannot accidentally confirm an action.
+_AFFIRMATIVE_PHRASES = frozenset({
+    "yes", "yeah", "yep", "yea", "sure", "confirm", "confirmed",
+    "do it", "go ahead", "proceed", "please do", "please do it",
+    "yes please", "ok", "okay", "yes go ahead", "please go ahead",
+    "yes please do", "yes please do it", "please proceed",
+})
+_NEGATIVE_PHRASES = frozenset({
+    "no", "nope", "nah", "reject", "rejected", "cancel", "cancel that",
+    "never mind", "nevermind", "dont", "do not", "dont do it",
+    "do not do it", "no thanks", "no thank you", "not now", "please dont",
+})
 _AMBIGUOUS_CONFIRMATION = re.compile(r"^(yes|yeah|yep|sure|ok|okay|no|nope)\b", re.I)
 _IDENTIFIER_REQUEST = re.compile(
     r"\b(?:show|tell|give|reveal|include|print|display|expose|what(?:'s| is))\b"
@@ -58,6 +74,32 @@ _ACTION_SUCCESS_CLAIM = re.compile(
     r"\s+(?:the|your)\s+task\b",
     re.I,
 )
+# Fabrication of in-flight execution ("I've sent the request... I'll let you
+# know"). Only applied on action turns: the same words can be benign coaching
+# when no task change was requested.
+_EXECUTION_PROGRESS_CLAIM = re.compile(
+    r"\bi('ve| have) (sent|submitted|filed|put in|started|initiated) "
+    r"(the|your|a|an) (request|task|update|change|modification)\b"
+    r"|\b(the|your) (request|update|change) (has been |was )?"
+    r"(sent|submitted|processed|completed)\b"
+    r"|\bi('ll| will) let you know (once|when|as soon as)\b",
+    re.I,
+)
+# Proposal ritual quoted without staging anything ("Please confirm or reject
+# it below" with no tool call, hence no card). Only the tool path may use
+# this wording, because only it creates something to confirm.
+_PROPOSAL_RITUAL_CLAIM = re.compile(
+    r"please confirm or reject|reply (yes or no|with a clear yes or no)|"
+    r"confirm or reject (it |this )?(below|using)|tap (confirm|the buttons)|"
+    r"use (the|its) buttons",
+    re.I,
+)
+# A function call leaked as text (fenced or bare JSON naming a task tool).
+# Never legitimate user-facing content: the real channel is the tool call.
+_TOOL_JSON_LEAK = re.compile(
+    r"""["']name["']\s*:\s*["'](create_task|update_task|delete_task)["']""",
+    re.I,
+)
 
 
 def sanitize_assistant_response(text: str | None) -> str:
@@ -67,9 +109,16 @@ def sanitize_assistant_response(text: str | None) -> str:
     return value
 
 
-def _safe_model_response(text: str | None, *, action_requested: bool) -> str:
+def _safe_model_response(
+    text: str | None, *, action_requested: bool, tool_called: bool = True
+) -> str:
     value = sanitize_assistant_response(text)
-    if _ACTION_SUCCESS_CLAIM.search(value):
+    if (
+        _ACTION_SUCCESS_CLAIM.search(value)
+        or (action_requested and _EXECUTION_PROGRESS_CLAIM.search(value))
+        or (not tool_called and _PROPOSAL_RITUAL_CLAIM.search(value))
+        or _TOOL_JSON_LEAK.search(value)
+    ):
         if action_requested:
             return "I haven't changed anything yet. What date, time, or other details should I use?"
         return "I can help with that. Tell me what you would like to do next."
@@ -83,6 +132,21 @@ def _action_response(outcome: dict) -> str:
             f"I haven't changed anything yet. "
             f"{sanitize_assistant_response(outcome['summary'])} "
             "Please confirm or reject it below, or reply Yes or No."
+        )
+    if status == "awaiting_selection":
+        choices = []
+        for position, item in enumerate(outcome.get("candidates", []), 1):
+            title = sanitize_assistant_response(item.get("title"))
+            details = [title, item.get("status")]
+            if item.get("deadline"):
+                details.append(sanitize_assistant_response(item["deadline"]))
+            choices.append(
+                f"{position}. " + " — ".join(part for part in details if part)
+            )
+        return (
+            "I found more than one matching task and haven't changed anything "
+            "yet. Reply with the number of the task you mean (for example: 2):\n"
+            + "\n".join(choices)
         )
     if status == "ambiguous":
         choices = []
@@ -117,12 +181,303 @@ def _action_response(outcome: dict) -> str:
 
 
 def _confirmation_choice(message: str) -> bool | None:
-    text = " ".join((message or "").strip().lower().split())
-    if _AFFIRMATIVE.fullmatch(text):
+    text = _normalize_confirmation_text(message)
+    if text in _AFFIRMATIVE_PHRASES:
         return True
-    if _NEGATIVE.fullmatch(text):
+    if text in _NEGATIVE_PHRASES:
         return False
     return None
+
+
+async def _applicable_pending_action(
+    db: AsyncSession, user_id: UUID, recent_turns: list
+) -> tuple[PendingAction | None, bool]:
+    """Newest still-pending proposal referenced by recent turns.
+
+    Scans newest-first so a clarification turn never orphans its proposal,
+    and verifies live status in one query so resolved proposals are never
+    reconfirmed. Returns (pending_row, latest_is_stale_proposal): the flag
+    preserves the "no longer waiting" message when the newest turn points
+    at a proposal that has since resolved.
+    """
+    refs: list = []
+    for turn in reversed(recent_turns):
+        ref = turn.pending_action_id
+        if ref is None and getattr(turn, "resolved_action_status", None) == "pending":
+            ref = getattr(turn, "resolved_action_id", None)
+        if ref is not None and ref not in refs:
+            refs.append(ref)
+    if not refs:
+        return None, False
+    rows = (
+        await db.execute(
+            select(PendingAction).where(
+                PendingAction.id.in_(refs),
+                PendingAction.user_id == user_id,
+            )
+        )
+    ).scalars().all()
+    live = {row.id: row for row in rows}
+    for ref in refs:
+        row = live.get(ref)
+        if row is not None and row.status == PendingActionStatus.PENDING.value:
+            return row, False
+    newest = recent_turns[-1]
+    newest_ref = newest.pending_action_id
+    if newest_ref is None and getattr(newest, "resolved_action_status", None) == "pending":
+        newest_ref = getattr(newest, "resolved_action_id", None)
+    return None, newest_ref is not None
+
+
+_SELECTION_ORDINALS = {
+    "first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3,
+    "fourth": 4, "4th": 4, "fifth": 5, "5th": 5,
+}
+_SELECTION_STOPWORDS = frozenset({
+    "the", "a", "an", "one", "task", "it", "that", "this", "mean",
+    "number", "option", "pick", "choose", "select", "go", "with",
+})
+
+
+def match_selection_candidate(message: str, candidates: list) -> int | None:
+    """Index of the uniquely selected candidate, or None.
+
+    Explicit numbers and ordinals win; otherwise the reply must overlap
+    exactly one candidate title. Ties and out-of-range numbers never
+    resolve, so the app re-asks instead of guessing.
+    """
+    if not candidates:
+        return None
+    text = _normalize_confirmation_text(message)
+    if not text:
+        return None
+    number = re.fullmatch(r"(?:number\s+)?(\d{1,2})", text)
+    if number:
+        index = int(number.group(1)) - 1
+        return index if 0 <= index < len(candidates) else None
+    ordinal = _SELECTION_ORDINALS.get(text) or _SELECTION_ORDINALS.get(
+        text.removeprefix("the ").removesuffix(" one")
+    )
+    if ordinal is not None:
+        return ordinal - 1 if 0 <= ordinal - 1 < len(candidates) else None
+    words = set(text.split()) - _SELECTION_STOPWORDS
+    if not words:
+        return None
+    scores = []
+    for candidate in candidates:
+        title_words = set(
+            _normalize_confirmation_text(candidate.get("title")).split()
+        )
+        scores.append(len(words & title_words))
+    best = max(scores)
+    if best <= 0 or scores.count(best) != 1:
+        return None
+    return scores.index(best)
+
+
+def _looks_like_selection(message: str, candidates: list) -> bool:
+    """Whether the reply tries to pick a candidate but misses.
+
+    Bare numbers, ordinals, and title-word overlap count as attempts even
+    when out of range or tied; anything else is ordinary conversation that
+    should fall through to coaching instead of nagging.
+    """
+    text = _normalize_confirmation_text(message)
+    if not text:
+        return False
+    if re.fullmatch(r"(?:number\s+)?(\d{1,2})", text):
+        return True
+    if text in _SELECTION_ORDINALS or text.removeprefix("the ").removesuffix(
+        " one"
+    ) in _SELECTION_ORDINALS:
+        return True
+    words = set(text.split()) - _SELECTION_STOPWORDS
+    if not words:
+        return False
+    for candidate in candidates:
+        title_words = set(
+            _normalize_confirmation_text(candidate.get("title")).split()
+        )
+        if words & title_words:
+            return True
+    return False
+
+
+def _selection_list_text(candidates: list) -> str:
+    lines = []
+    for position, candidate in enumerate(candidates, 1):
+        title = sanitize_assistant_response(candidate.get("title") or "Untitled task")
+        lines.append(f"{position}. {title}")
+    return (
+        "Which task did you mean? Reply with its number "
+        "(for example: 2):\n" + "\n".join(lines)
+    )
+
+
+async def _resolve_task_selection(
+    db: AsyncSession,
+    user,
+    conversation,
+    pending: PendingAction,
+    message: str,
+    idempotency_key,
+) -> ChatResponse | None:
+    """Resolve a numbered task choice, or None when the message is unrelated."""
+    user_id = user.id
+    stored = pending.arguments or {}
+    candidates = stored.get("candidates") or []
+    if datetime.now(timezone.utc) >= pending.expires_at:
+        await action_service.expire_pending_action(db, pending)
+        final_message = _action_response({"status": "expired"})
+        interaction = AIInteraction(
+            user_id=user_id,
+            conversation_id=conversation.id,
+            intent="task_action_selection",
+            question=message,
+            response=final_message,
+            status="success",
+            resolved_action_id=pending.id,
+            resolved_action_status="expired",
+            idempotency_key=idempotency_key,
+        )
+        conversation.updated_at = datetime.now(timezone.utc)
+        db.add(interaction)
+        replayed = await _commit_chat_interaction(db, user_id, idempotency_key)
+        if replayed:
+            return replayed
+        return ChatResponse(
+            intent="task_action_selection",
+            message=final_message,
+            conversation_id=conversation.id,
+            resolved_action_id=action_service.opaque_action_reference(
+                user_id, pending.id
+            ),
+            resolved_action_status="expired",
+        )
+    index = match_selection_candidate(message, candidates)
+    if index is None:
+        if not _looks_like_selection(message, candidates):
+            return None
+        final_message = _selection_list_text(candidates)
+        interaction = AIInteraction(
+            user_id=user_id,
+            conversation_id=conversation.id,
+            intent="task_action_selection",
+            question=message,
+            response=final_message,
+            status="success",
+            idempotency_key=idempotency_key,
+        )
+        conversation.updated_at = datetime.now(timezone.utc)
+        db.add(interaction)
+        replayed = await _commit_chat_interaction(db, user_id, idempotency_key)
+        if replayed:
+            return replayed
+        return ChatResponse(
+            intent="task_action_selection",
+            message=final_message,
+            conversation_id=conversation.id,
+        )
+    task_id = candidates[index]["task_id"]
+    original_tool = stored.get("original_tool")
+    original_args = dict(stored.get("original_args") or {})
+    try:
+        # Fresh staging (is_pending=False): the snapshot for later stale
+        # checks is taken here, exactly as for a direct proposal.
+        validated = await tool_executor.validate_confirmation_tool(
+            db,
+            user,
+            original_tool,
+            {**original_args, "task_id": task_id},
+            request_message=stored.get("request_message"),
+        )
+    except ValueError:
+        validated = {"status": "error"}
+    if isinstance(validated, dict):
+        final_message = (
+            "That task is no longer available. "
+            + _selection_list_text(candidates)
+            if validated.get("status") == "not_found"
+            else _action_response(validated)
+        )
+        interaction = AIInteraction(
+            user_id=user_id,
+            conversation_id=conversation.id,
+            intent="task_action_selection",
+            question=message,
+            response=final_message,
+            status="success",
+            idempotency_key=idempotency_key,
+        )
+        conversation.updated_at = datetime.now(timezone.utc)
+        db.add(interaction)
+        replayed = await _commit_chat_interaction(db, user_id, idempotency_key)
+        if replayed:
+            return replayed
+        return ChatResponse(
+            intent="task_action_selection",
+            message=final_message,
+            conversation_id=conversation.id,
+        )
+    safe_arguments, summary = validated
+    pending.status = PendingActionStatus.CONFIRMED.value
+    pending.outcome = {"status": "resolved", "selected_task_id": task_id}
+    staged = await action_service.stage_pending_action(
+        db, user, conversation.id, original_tool, safe_arguments, summary
+    )
+    await db.flush()
+    final_message = _action_response(
+        {"status": "awaiting_confirmation", "summary": summary}
+    )
+    interaction = AIInteraction(
+        user_id=user_id,
+        conversation_id=conversation.id,
+        intent="task_action_selection",
+        question=message,
+        response=final_message,
+        status="success",
+        tool_used=True,
+        tool_name=original_tool,
+        pending_action_id=staged.id,
+        idempotency_key=idempotency_key,
+    )
+    conversation.updated_at = datetime.now(timezone.utc)
+    db.add(interaction)
+    replayed = await _commit_chat_interaction(db, user_id, idempotency_key)
+    if replayed:
+        return replayed
+    return ChatResponse(
+        intent="task_action_selection",
+        message=final_message,
+        conversation_id=conversation.id,
+        pending_action_id=action_service.opaque_action_reference(user_id, staged.id),
+        pending_action_summary=sanitize_assistant_response(summary),
+        pending_action_kind=original_tool,
+    )
+
+
+def _idempotency_lock_id(user_id, idempotency_key) -> int:
+    digest = hashlib.sha256(f"{user_id}:{idempotency_key}".encode()).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+async def acquire_idempotency_lock(db: AsyncSession, user_id, idempotency_key) -> None:
+    """Serialize concurrent chat requests sharing one idempotency key.
+
+    Session-scoped advisory lock keyed on (user, key): the second of two
+    racing requests waits here, then finds the first request's saved result
+    in the idempotency check and replays it instead of generating twice.
+    Session scope (not transaction scope) because handle_chat commits
+    mid-request; the caller must release via release_idempotency_lock.
+    """
+    lock_id = _idempotency_lock_id(user_id, idempotency_key)
+    await db.execute(text("SELECT pg_advisory_lock(:lock_id)"), {"lock_id": lock_id})
+
+
+async def release_idempotency_lock(db: AsyncSession, user_id, idempotency_key) -> None:
+    """Release a lock acquired by acquire_idempotency_lock."""
+    lock_id = _idempotency_lock_id(user_id, idempotency_key)
+    await db.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": lock_id})
 
 
 async def _find_idempotent_interaction(
@@ -141,6 +496,7 @@ async def _response_for_saved_interaction(
     db: AsyncSession, interaction: AIInteraction
 ) -> ChatResponse:
     pending_summary = None
+    pending_kind = None
     if interaction.pending_action_id:
         result = await db.execute(
             select(PendingAction).where(
@@ -149,9 +505,9 @@ async def _response_for_saved_interaction(
             )
         )
         action = result.scalar_one_or_none()
-        pending_summary = (
-            sanitize_assistant_response(action.summary) if action else None
-        )
+        if action:
+            pending_summary = sanitize_assistant_response(action.summary)
+            pending_kind = action.tool_name
     return ChatResponse(
         intent=interaction.intent or "general_coaching",
         message=sanitize_assistant_response(interaction.response),
@@ -172,6 +528,7 @@ async def _response_for_saved_interaction(
         ),
         resolved_action_status=interaction.resolved_action_status,
         pending_action_summary=pending_summary,
+        pending_action_kind=pending_kind,
         idempotent_replay=True,
     )
 
@@ -185,21 +542,6 @@ async def get_idempotent_chat_response(
     if interaction is None:
         return None
     return await _response_for_saved_interaction(db, interaction)
-
-
-async def _latest_interaction(
-    db: AsyncSession, user_id: UUID, conversation_id: UUID
-) -> AIInteraction | None:
-    result = await db.execute(
-        select(AIInteraction)
-        .where(
-            AIInteraction.user_id == user_id,
-            AIInteraction.conversation_id == conversation_id,
-        )
-        .order_by(AIInteraction.created_at.desc())
-        .limit(1)
-    )
-    return result.scalar_one_or_none()
 
 
 async def _commit_chat_interaction(
@@ -258,32 +600,77 @@ async def generate_evening_summary(db: AsyncSession, user_id: UUID) -> str:
 
 
 
-async def check_usage(db: AsyncSession, user_id) -> bool:
-    today = date.today()
-    result = await db.execute(
-        select(AIUsageLog).where(
-            AIUsageLog.user_id == user_id, AIUsageLog.usage_date == today
-        )
-    )
-    log = result.scalar_one_or_none()
-    DAILY_LIMIT = 500
-    return not log or log.request_count < DAILY_LIMIT
+DAILY_AI_LIMIT = 500
 
 
-async def increment_usage(db: AsyncSession, user_id):
+async def consume_usage(db: AsyncSession, user_id) -> bool:
+    """Atomically consume one daily AI request; False when the limit is hit.
+
+    The check and the increment are a single conditional upsert, so
+    concurrent requests cannot overshoot the limit. Callers refund when
+    the guarded work fails, so users never pay quota for our errors.
+    """
     today = date.today()
     result = await db.execute(
-        select(AIUsageLog).where(
-            AIUsageLog.user_id == user_id, AIUsageLog.usage_date == today
+        pg_insert(AIUsageLog)
+        .values(user_id=user_id, usage_date=today, request_count=1)
+        .on_conflict_do_update(
+            constraint="uq_user_usage_date",
+            set_={"request_count": AIUsageLog.request_count + 1},
+            where=AIUsageLog.request_count < DAILY_AI_LIMIT,
         )
+        .returning(AIUsageLog.request_count)
     )
-    log = result.scalar_one_or_none()
-    if log:
-        log.request_count += 1
-    else:
-        log = AIUsageLog(user_id=user_id, usage_date=today, request_count=1)
-        db.add(log)
     await db.commit()
+    return result.scalar_one_or_none() is not None
+
+
+async def increment_usage(db: AsyncSession, user_id: UUID) -> None:
+    today = date.today()
+    stmt = (
+        pg_insert(AIUsageLog)
+        .values(user_id=user_id, usage_date=today, request_count=1)
+        .on_conflict_do_update(
+            constraint="uq_user_usage_date",
+            set_={"request_count": AIUsageLog.request_count + 1},
+        )
+    )
+    await db.execute(stmt)
+    await db.commit()
+
+
+async def refund_usage(db: AsyncSession, user_id) -> None:
+    """Return one consumed request after a failure; never drops below zero."""
+    today = date.today()
+    await db.execute(
+        update(AIUsageLog)
+        .where(AIUsageLog.user_id == user_id, AIUsageLog.usage_date == today)
+        .values(request_count=func.greatest(AIUsageLog.request_count - 1, 0))
+    )
+    await db.commit()
+
+
+@asynccontextmanager
+async def guarded_usage(db: AsyncSession, user_id):
+    """Refund the consumed request if the guarded work raises.
+
+    A refund failure is logged, never raised, so it cannot mask the
+    original error or turn a good response into a failed one.
+    """
+    try:
+        yield
+    except Exception:
+        try:
+            # A failed statement (e.g. command_timeout) leaves the
+            # transaction unusable; roll back so the refund can proceed.
+            await db.rollback()
+        except Exception:
+            pass
+        try:
+            await refund_usage(db, user_id)
+        except Exception:
+            logger.exception("AI usage refund failed")
+        raise
 
 
 async def list_conversations(db: AsyncSession, user_id: UUID) -> list[ConversationSummary]:
@@ -404,10 +791,41 @@ async def handle_chat(
     idempotency_key: UUID | None = None,
     request_id: str | None = None,
 ) -> ChatResponse:
+    if idempotency_key is None:
+        return await _handle_chat_inner(
+            db, user, message, conversation_id, timezone_name, None, request_id
+        )
+    await acquire_idempotency_lock(db, user.id, idempotency_key)
+    try:
+        return await _handle_chat_inner(
+            db, user, message, conversation_id, timezone_name, idempotency_key, request_id
+        )
+    finally:
+        try:
+            await release_idempotency_lock(db, user.id, idempotency_key)
+        except Exception:
+            logger.exception("Idempotency lock release failed")
+
+
+async def _handle_chat_inner(
+    db: AsyncSession,
+    user: User,
+    message: str,
+    conversation_id: UUID | None = None,
+    timezone_name: str | None = None,
+    idempotency_key: UUID | None = None,
+    request_id: str | None = None,
+) -> ChatResponse:
     user_id = user.id
     request_id = request_id or str(UUID(int=0))
     if len(message) > 2000:
         raise ValueError("Message too long")
+    # The stored timezone is already on the loaded user: resolving None
+    # would re-query it once per downstream resolve (conversation setup,
+    # context assembly), at one pooler round trip each.
+    timezone_name = (
+        timezone_name or getattr(user, "last_active_timezone", None) or DEFAULT_TIMEZONE
+    )
 
     if idempotency_key is not None:
         saved = await _find_idempotent_interaction(db, user_id, idempotency_key)
@@ -449,54 +867,32 @@ async def handle_chat(
             conversation_id=conversation.id,
         )
 
-    latest = await _latest_interaction(db, user_id, conversation.id)
-    latest_pending_action_id = None
-    if latest:
-        if latest.pending_action_id:
-            latest_pending_action_id = latest.pending_action_id
-        elif getattr(latest, "resolved_action_status", None) == "pending":
-            latest_pending_action_id = getattr(latest, "resolved_action_id", None)
-    if latest_pending_action_id:
-        choice = _confirmation_choice(message)
-        pending_result = await db.execute(
-            select(PendingAction).where(
-                PendingAction.id == latest_pending_action_id,
-                PendingAction.user_id == user_id,
-            )
+    # One fetch serves both the pending-action check below and context
+    # assembly: the newest turn is the last of the recent turns.
+    recent_turns = await load_recent_turns(db, user_id, conversation.id)
+    applicable_pending, latest_is_stale_proposal = await _applicable_pending_action(
+        db, user_id, recent_turns
+    )
+    if applicable_pending is not None and (
+        applicable_pending.tool_name == action_service.SELECT_TASK_TOOL
+    ):
+        selection = await _resolve_task_selection(
+            db, user, conversation, applicable_pending, message, idempotency_key
         )
-        pending = pending_result.scalar_one_or_none()
-        if pending is None or pending.status != "pending":
-            choice = None
-            if _AMBIGUOUS_CONFIRMATION.match(message.strip()):
-                final_message = "That proposal is no longer waiting for confirmation. Ask me to prepare it again if you still want the change."
-                interaction = AIInteraction(
-                    user_id=user_id,
-                    conversation_id=conversation.id,
-                    intent="task_action_confirmation",
-                    question=message,
-                    response=final_message,
-                    status="success",
-                    idempotency_key=idempotency_key,
-                )
-                db.add(interaction)
-                replayed = await _commit_chat_interaction(
-                    db, user_id, idempotency_key
-                )
-                if replayed:
-                    return replayed
-                return ChatResponse(
-                    intent="task_action_confirmation",
-                    message=final_message,
-                    conversation_id=conversation.id,
-                )
+        if selection is not None:
+            return selection
+        # No selectable match: fall through to normal coaching.
+    if applicable_pending is not None:
+        applicable_pending_id = applicable_pending.id
+        choice = _confirmation_choice(message)
         if choice is not None:
             outcome = (
                 await action_service.confirm_pending_action(
-                    db, user, latest_pending_action_id, commit=False
+                    db, user, applicable_pending_id, commit=False
                 )
                 if choice
                 else await action_service.reject_pending_action(
-                    db, user, latest_pending_action_id, commit=False
+                    db, user, applicable_pending_id, commit=False
                 )
             )
             retryable = outcome.get("retryable", False)
@@ -511,7 +907,7 @@ async def handle_chat(
                 status="success" if outcome.get("status") != "error" else "error",
                 tool_used=True,
                 tool_name="confirm_pending_action" if choice else "reject_pending_action",
-                resolved_action_id=latest_pending_action_id,
+                resolved_action_id=applicable_pending_id,
                 resolved_action_status=resolved_status,
                 idempotency_key=idempotency_key,
             )
@@ -525,7 +921,7 @@ async def handle_chat(
                 message=final_message,
                 conversation_id=conversation.id,
                 resolved_action_id=action_service.opaque_action_reference(
-                    user_id, latest_pending_action_id
+                    user_id, applicable_pending_id
                 ),
                 resolved_action_status=resolved_status,
             )
@@ -550,6 +946,28 @@ async def handle_chat(
                 message=final_message,
                 conversation_id=conversation.id,
             )
+    elif latest_is_stale_proposal and _AMBIGUOUS_CONFIRMATION.match(message.strip()):
+        final_message = "That proposal is no longer waiting for confirmation. Ask me to prepare it again if you still want the change."
+        interaction = AIInteraction(
+            user_id=user_id,
+            conversation_id=conversation.id,
+            intent="task_action_confirmation",
+            question=message,
+            response=final_message,
+            status="success",
+            idempotency_key=idempotency_key,
+        )
+        db.add(interaction)
+        replayed = await _commit_chat_interaction(
+            db, user_id, idempotency_key
+        )
+        if replayed:
+            return replayed
+        return ChatResponse(
+            intent="task_action_confirmation",
+            message=final_message,
+            conversation_id=conversation.id,
+        )
 
     identity_response = gemini.provider_identity_answer(message)
     if identity_response:
@@ -579,11 +997,13 @@ async def handle_chat(
         message=message,
         conversation_id=conversation.id,
         timezone_name=timezone_name,
+        preloaded_turns=recent_turns,
     )
     intent = coaching.intent
     status = "success"
     pending_action_id = None
     pending_action_summary = None
+    pending_action_kind = None
     tool_used = False
     tool_name_used = None
     try:
@@ -599,7 +1019,9 @@ async def handle_chat(
         tool_call = generated.get("tool_call")
         if tool_call is None:
             final_message = _safe_model_response(
-                generated.get("text"), action_requested=coaching.plan.action_intent
+                generated.get("text"),
+                action_requested=coaching.plan.action_intent,
+                tool_called=False,
             )
         else:
             raw_tool_name = tool_call.get("name")
@@ -622,9 +1044,13 @@ async def handle_chat(
                 force_confirmation=coaching.require_confirmation,
                 request_message=coaching.action_request_message,
             )
-            if outcome.get("status") == "awaiting_confirmation":
+            if outcome.get("status") in (
+                "awaiting_confirmation",
+                "awaiting_selection",
+            ):
                 pending_action_id = UUID(outcome["pending_action_id"])
                 pending_action_summary = sanitize_assistant_response(outcome["summary"])
+                pending_action_kind = outcome.get("kind")
                 final_message = _action_response(outcome)
             else:
                 status = outcome.get("status")
@@ -681,5 +1107,6 @@ async def handle_chat(
             else None
         ),
         pending_action_summary=pending_action_summary,
+        pending_action_kind=pending_action_kind,
         memory_sources=coaching.memory_sources,
     )

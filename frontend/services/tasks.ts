@@ -69,6 +69,7 @@ export async function updateTask(taskId: string, input: Partial<TaskInput>): Pro
 export async function deleteTask(taskId: string) {
   const headers = await getAuthHeader();
   const response = await api.delete(`/api/tasks/${taskId}`, { headers });
+  await cancelTaskReminder(taskId);
   await removeTaskFromCalendar(taskId);
   return response.data;
 }
@@ -93,8 +94,15 @@ export async function getTaskById(taskId: string) {
 
 export async function breakdownTask(taskId: string) {
   const headers = await getAuthHeader();
-  const response = await api.post(`/api/tasks/${taskId}/breakdown`, {}, { headers });
-  return response.data;
+  try {
+    const response = await api.post(`/api/tasks/${taskId}/breakdown`, {}, { headers });
+    return response.data;
+  } catch (error: any) {
+    if (error?.response?.status === 403) {
+      throw new Error('AI processing is off. Turn it on in Security & Privacy to break down tasks.');
+    }
+    throw error;
+  }
 }
 
 // "Not now" — friendlier wrapper over the existing snooze mechanism.
@@ -198,6 +206,9 @@ export async function parseVoiceTask(transcript: string): Promise<VoiceTaskParse
     headers: await getAuthHeader(),
     body: JSON.stringify({ transcript, today }),
   });
+  if (response.status === 403) {
+    throw new Error('AI processing is off. Turn it on in Security & Privacy to use voice parsing.');
+  }
   if (!response.ok) throw new Error("Couldn't understand that. Please try again.");
   return response.json();
 }

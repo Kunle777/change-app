@@ -17,8 +17,9 @@ async def create_checkin(db: AsyncSession, checkin_data: Union[MorningCheckInCre
         **checkin_data.model_dump(exclude_unset=True)
     )
     db.add(db_checkin)
-    await db.commit()
+    await db.flush()
     await db.refresh(db_checkin)
+    await db.commit()
     enqueue_memory_source_index(
         source_type="check_in",
         source_id=db_checkin.id,

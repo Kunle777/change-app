@@ -11,6 +11,7 @@ import AuthLogo from '../components/auth/AuthLogo';
 import AuthInput from '../components/auth/AuthInput';
 import AuthDivider from '../components/auth/AuthDivider';
 import { PrimaryButton, SecondaryButton } from '../components/auth/Buttons';
+import ValueProps from '../components/auth/ValueProps';
 import { friendlyAuthError, isValidEmail, MIN_PASSWORD } from '../utils/authErrors';
 
 
@@ -62,7 +63,7 @@ export default function RegisterScreen({ navigation }: Props) {
         return;
       }
       if (data.session) {
-        navigation.replace('MainTabs');;
+        navigation.replace('MainTabs');
       } else {
         Alert.alert('Check your email', 'We sent you a confirmation link. Confirm it, then log in.');
         navigation.navigate('Login');
@@ -79,7 +80,7 @@ export default function RegisterScreen({ navigation }: Props) {
     setGoogleLoading(true);
     try {
       const session = await signInWithGoogle();
-      if (session) navigation.replace('MainTabs');;
+      if (session) navigation.replace('MainTabs');
     } catch (err) {
       Alert.alert('Google sign-in', friendlyAuthError(err));
     } finally {
@@ -93,9 +94,10 @@ export default function RegisterScreen({ navigation }: Props) {
     <AuthScreen onBack={() => (navigation.canGoBack() ? navigation.goBack() : navigation.navigate('Login'))}>
       <AuthLogo />
       <Text style={{ color: colors.text, fontSize: 26, fontWeight: '800' }}>Create your account</Text>
-      <Text style={{ color: colors.textMuted, marginTop: 6, marginBottom: 24 }}>
-        Get started with ELVYN and take the first step towards a more focused, balanced you.
+      <Text style={{ color: colors.textMuted, marginTop: 6, marginBottom: 18 }}>
+        Make progress personal — your tasks, reflections, and AI coach in one place.
       </Text>
+      <ValueProps />
 
       <AuthInput
         icon="person-outline" placeholder="Full name" value={name}
@@ -142,7 +144,12 @@ export default function RegisterScreen({ navigation }: Props) {
 
       <View style={{ flexDirection: 'row', justifyContent: 'center', marginTop: 28 }}>
         <Text style={{ color: colors.textMuted }}>Already have an account? </Text>
-        <TouchableOpacity onPress={() => navigation.navigate('Login')}>
+        <TouchableOpacity
+          onPress={() => navigation.navigate('Login')}
+          accessibilityRole="button"
+          accessibilityLabel="Log in"
+          hitSlop={8}
+        >
           <Text style={{ color: colors.primary, fontWeight: '700' }}>Log in</Text>
         </TouchableOpacity>
       </View>

@@ -1,3 +1,4 @@
+import asyncio
 import os
 import math
 import unittest
@@ -14,7 +15,39 @@ os.environ.setdefault(
 from app.braindump import service as braindump_service
 from app.braindump.schemas import BrainDumpUpdate
 from app.memory import embedding, service
+from app.memory import tasks as memory_tasks
 from app.memory.config import EMBEDDING_DIM
+
+
+class EnqueueSchedulingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_enqueue_returns_without_publishing_inline(self):
+        with patch.object(
+            memory_tasks, "_publish_index_job", new=Mock(return_value=True)
+        ) as publish:
+            ok = memory_tasks.enqueue_memory_source_index(
+                source_type="brain_dump",
+                source_id=uuid.uuid4(),
+                user_id=uuid.uuid4(),
+            )
+            self.assertTrue(ok)
+            publish.assert_not_called()
+            for _ in range(100):
+                if publish.called:
+                    break
+                await asyncio.sleep(0.01)
+            publish.assert_called_once()
+
+    def test_enqueue_publishes_inline_without_running_loop(self):
+        with patch.object(
+            memory_tasks, "_publish_index_job", new=Mock(return_value=True)
+        ) as publish:
+            ok = memory_tasks.enqueue_memory_source_index(
+                source_type="brain_dump",
+                source_id=uuid.uuid4(),
+                user_id=uuid.uuid4(),
+            )
+            self.assertTrue(ok)
+            publish.assert_called_once()
 
 
 class MemoryEmbeddingTests(unittest.IsolatedAsyncioTestCase):
@@ -165,11 +198,21 @@ class MemoryServiceTests(unittest.IsolatedAsyncioTestCase):
         user_id = uuid.uuid4()
         dump_id = uuid.uuid4()
         dump = SimpleNamespace(id=dump_id, content="old thought")
+        fresh = SimpleNamespace(id=dump_id, content="updated thought")
         events = []
+        update_result = SimpleNamespace(scalar_one_or_none=lambda: fresh)
+
+        async def fake_execute(statement, *args, **kwargs):
+            text = str(statement)
+            if "DELETE FROM memory_chunks" in text:
+                events.append("delete_chunks")
+                return SimpleNamespace()
+            events.append("update")
+            return update_result
+
         db = SimpleNamespace(
-            execute=AsyncMock(side_effect=lambda *args: events.append("delete_chunks")),
+            execute=AsyncMock(side_effect=fake_execute),
             commit=AsyncMock(side_effect=lambda: events.append("commit")),
-            refresh=AsyncMock(),
         )
         enqueue = Mock(side_effect=lambda **kwargs: events.append("enqueue"))
 
@@ -188,27 +231,28 @@ class MemoryServiceTests(unittest.IsolatedAsyncioTestCase):
                 user_id,
             )
 
-        self.assertIs(updated, dump)
-        self.assertEqual(dump.content, "updated thought")
-        db.execute.assert_awaited_once()
-        delete_query = str(db.execute.await_args.args[0])
-        self.assertIn("DELETE FROM memory_chunks", delete_query)
+        self.assertIs(updated, fresh)
+        self.assertEqual(db.execute.await_count, 2)
+        delete_call, update_call = db.execute.await_args_list
+        self.assertIn("DELETE FROM memory_chunks", str(delete_call.args[0]))
         self.assertEqual(
-            db.execute.await_args.args[1],
+            delete_call.args[1],
             {
                 "user_id": user_id,
                 "source_type": "brain_dump",
                 "source_id": dump_id,
             },
         )
+        update_query = str(update_call.args[0])
+        self.assertIn("UPDATE brain_dumps", update_query)
+        self.assertIn("RETURNING", update_query)
         db.commit.assert_awaited_once()
-        db.refresh.assert_awaited_once_with(dump)
         enqueue.assert_called_once_with(
             source_type="brain_dump",
             source_id=dump_id,
             user_id=user_id,
         )
-        self.assertEqual(events, ["delete_chunks", "commit", "enqueue"])
+        self.assertEqual(events, ["delete_chunks", "update", "commit", "enqueue"])
 
     async def test_updating_brain_dump_with_same_content_does_not_reindex(self):
         user_id = uuid.uuid4()

@@ -4,6 +4,7 @@ import FormattedText from './FormattedText';
 import MemorySources from './MemorySources';
 import PendingActionCard from './PendingActionCard';
 import type { ChatMessage } from './chatTypes';
+import { cardSummaryFallback } from '../../utils/chatMessages';
 import { useColors } from '../../theme/colors';
 
 type Props = {
@@ -59,9 +60,12 @@ export default function ChatBubble({ message, showAvatar, busy, onConfirm, onRej
         >
           <FormattedText text={message.text} color={colors.text} bulletColor={colors.primary} />
           <MemorySources sources={message.sources} />
-          {message.pendingActionId && message.pendingActionSummary ? (
+          {message.pendingActionId ? (
             <PendingActionCard
-              summary={message.pendingActionSummary}
+              summary={
+                message.pendingActionSummary
+                ?? cardSummaryFallback(message.pendingActionStatus)
+              }
               status={message.pendingActionStatus}
               busy={busy}
               onConfirm={() => onConfirm(message)}

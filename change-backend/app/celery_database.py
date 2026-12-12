@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 
 from app.database import DATABASE_URL
+from app.db_context import RLSAwareSession, maintenance_job
 
 
 @asynccontextmanager
@@ -23,9 +24,17 @@ async def celery_db_session() -> AsyncIterator[AsyncSession]:
         poolclass=NullPool,
         connect_args={"statement_cache_size": 0},
     )
-    factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    factory = async_sessionmaker(engine, expire_on_commit=False, class_=RLSAwareSession)
     try:
         async with factory() as session:
             yield session
     finally:
         await engine.dispose()
+
+
+@asynccontextmanager
+async def maintenance_db_session(job_name: str) -> AsyncIterator[AsyncSession]:
+    """Fresh session declaring a named cross-user maintenance job."""
+    async with celery_db_session() as db:
+        async with maintenance_job(db, job_name):
+            yield db

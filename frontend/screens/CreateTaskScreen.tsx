@@ -2,14 +2,20 @@ import { useState, useEffect } from 'react';
 import {
   View,
   Text,
-  TextInput,
   TouchableOpacity,
   ScrollView,
   Alert,
   Modal,
   Switch,
+  Platform,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import DateTimePicker from '@react-native-community/datetimepicker';
+import { Ionicons } from '@expo/vector-icons';
+import { useColors } from '../theme/colors';
+import Button from '../components/ui/Button';
+import Field from '../components/ui/Field';
 import { createTask, updateTask, getTaskById } from '../services/tasks';
 import {
   isTaskSyncedToCalendar,
@@ -68,6 +74,7 @@ function isTaskPriority(value?: string): value is TaskPriority {
 }
 
 export default function CreateTaskScreen({ route, navigation }: any) {
+  const colors = useColors();
   const taskId: string | undefined = route.params?.taskId;
   const prefill: TaskPrefill | undefined = !taskId ? route.params?.prefill : undefined;
   const prefilledDate: Date | undefined = route.params?.prefilledDate
@@ -228,86 +235,100 @@ export default function CreateTaskScreen({ route, navigation }: any) {
     RECURRENCE_OPTIONS.find((r) => r.value === recurrence)?.label ?? 'Does not repeat';
 
   return (
-    <ScrollView style={{ flex: 1, padding: 20 }}>
-      <TouchableOpacity onPress={() => navigation.goBack()}>
-        <Text>← Cancel</Text>
+    <SafeAreaView style={{ flex: 1, backgroundColor: colors.background }} edges={['top']}>
+    <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+    <ScrollView
+      style={{ flex: 1 }}
+      contentContainerStyle={{ padding: 20, paddingBottom: 40 }}
+      keyboardShouldPersistTaps="handled"
+    >
+      <TouchableOpacity
+        onPress={() => navigation.goBack()}
+        hitSlop={12}
+        accessibilityRole="button"
+        accessibilityLabel="Cancel"
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+          <Ionicons name="chevron-back" size={20} color={colors.primary} />
+          <Text style={{ color: colors.primary, fontWeight: '600', fontSize: 15 }}>Cancel</Text>
+        </View>
       </TouchableOpacity>
 
-      <Text style={{ fontSize: 20, fontWeight: '700', marginTop: 16, marginBottom: 20 }}>
+      <Text style={{ fontSize: 22, fontWeight: '800', marginTop: 16, marginBottom: 20, color: colors.text }}>
         {isEdit ? 'Edit Task' : 'Create Task'}
       </Text>
 
       {/* Task Title */}
-      <Text style={{ fontSize: 12, color: '#888', marginBottom: 4 }}>Task title *</Text>
-      <TextInput
-        value={title}
-        onChangeText={setTitle}
-        placeholder="e.g. Finish portfolio website"
-        style={{
-          borderWidth: 1,
-          borderColor: '#ddd',
-          borderRadius: 10,
-          padding: 12,
-          marginBottom: 16,
-        }}
-      />
+      <View style={{ marginBottom: 16 }}>
+        <Field
+          label="Task title *"
+          value={title}
+          onChangeText={setTitle}
+          placeholder="e.g. Finish portfolio website"
+        />
+      </View>
       <View style={{ alignSelf: 'flex-start', marginTop: -8, marginBottom: 16 }}>
         <VoiceCaptureButton onTranscript={setTitle} />
       </View>
 
       {/* Description */}
-      <Text style={{ fontSize: 12, color: '#888', marginBottom: 4 }}>Description (optional)</Text>
-      <TextInput
-        value={description}
-        onChangeText={setDescription}
-        placeholder="Add more details..."
-        multiline
-        style={{
-          borderWidth: 1,
-          borderColor: '#ddd',
-          borderRadius: 10,
-          padding: 12,
-          minHeight: 70,
-          marginBottom: 16,
-          textAlignVertical: 'top',
-        }}
-      />
+      <View style={{ marginBottom: 16 }}>
+        <Field
+          label="Description (optional)"
+          value={description}
+          onChangeText={setDescription}
+          placeholder="Add more details..."
+          multiline
+          style={{ minHeight: 70, textAlignVertical: 'top' }}
+        />
+      </View>
 
       {/* Priority Selector */}
-      <Text style={{ fontSize: 12, color: '#888', marginBottom: 6 }}>Priority</Text>
+      <Text style={{ fontSize: 12, color: colors.textMuted, marginBottom: 6 }}>Priority</Text>
       <View style={{ flexDirection: 'row', gap: 8, marginBottom: 16 }}>
         {PRIORITIES.map((p) => (
           <TouchableOpacity
             key={p}
             onPress={() => setPriority(p)}
+            accessibilityRole="radio"
+            accessibilityState={{ selected: priority === p }}
             style={{
               flex: 1,
               paddingVertical: 10,
               borderRadius: 10,
               borderWidth: 1,
-              borderColor: priority === p ? '#4F46E5' : '#ddd',
-              backgroundColor: priority === p ? '#EEF0FF' : '#fff',
+              borderColor: priority === p ? colors.primary : colors.border,
+              backgroundColor: priority === p ? colors.primarySoft : colors.surface,
               alignItems: 'center',
             }}
           >
-            <Text style={{ textTransform: 'capitalize' }}>{p}</Text>
+            <Text style={{ textTransform: 'capitalize', color: colors.text }}>{p}</Text>
           </TouchableOpacity>
         ))}
       </View>
 
       {/* Due Date */}
-      <Text style={{ fontSize: 12, color: '#888', marginBottom: 4 }}>Due date (optional)</Text>
+      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+        <Text style={{ fontSize: 12, color: colors.textMuted }}>Due date (optional)</Text>
+        {dueDate ? (
+          <TouchableOpacity onPress={() => setDueDate(undefined)} hitSlop={8} accessibilityRole="button" accessibilityLabel="Clear due date">
+            <Text style={{ fontSize: 12, color: colors.primary, fontWeight: '600' }}>Clear</Text>
+          </TouchableOpacity>
+        ) : null}
+      </View>
       <TouchableOpacity
         onPress={() => setShowDatePicker(true)}
+        accessibilityRole="button"
         style={{
           borderWidth: 1,
-          borderColor: '#ddd',
+          borderColor: colors.border,
+          backgroundColor: colors.surface,
           borderRadius: 10,
           padding: 12,
           marginBottom: 16,
         }}
       >
-        <Text style={{ color: dueDate ? '#111' : '#999' }}>
+        <Text style={{ color: dueDate ? colors.text : colors.textMuted }}>
           {dueDate ? dueDate.toLocaleDateString() : 'Select date'}
         </Text>
       </TouchableOpacity>
@@ -316,18 +337,27 @@ export default function CreateTaskScreen({ route, navigation }: any) {
       )}
 
       {/* Reminder Time */}
-      <Text style={{ fontSize: 12, color: '#888', marginBottom: 4 }}>Reminder (optional)</Text>
+      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+        <Text style={{ fontSize: 12, color: colors.textMuted }}>Reminder (optional)</Text>
+        {reminderTime ? (
+          <TouchableOpacity onPress={() => setReminderTime(undefined)} hitSlop={8} accessibilityRole="button" accessibilityLabel="Clear reminder">
+            <Text style={{ fontSize: 12, color: colors.primary, fontWeight: '600' }}>Clear</Text>
+          </TouchableOpacity>
+        ) : null}
+      </View>
       <TouchableOpacity
         onPress={() => setShowTimePicker(true)}
+        accessibilityRole="button"
         style={{
           borderWidth: 1,
-          borderColor: '#ddd',
+          borderColor: colors.border,
+          backgroundColor: colors.surface,
           borderRadius: 10,
           padding: 12,
           marginBottom: 16,
         }}
       >
-        <Text style={{ color: reminderTime ? '#111' : '#999' }}>
+        <Text style={{ color: reminderTime ? colors.text : colors.textMuted }}>
           {reminderTime
             ? reminderTime.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
             : 'Select time'}
@@ -344,25 +374,29 @@ export default function CreateTaskScreen({ route, navigation }: any) {
           alignItems: 'center',
           justifyContent: 'space-between',
           borderWidth: 1,
-          borderColor: '#ddd',
+          borderColor: colors.border,
+          backgroundColor: colors.surface,
           borderRadius: 10,
           padding: 12,
           marginBottom: 16,
         }}
       >
         <View style={{ flex: 1, paddingRight: 8 }}>
-          <Text style={{ fontSize: 14, fontWeight: '600', color: '#111' }}>
-            Priority Reminder 🚨
-          </Text>
-          <Text style={{ fontSize: 12, color: '#888', marginTop: 2 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <Ionicons name="notifications-outline" size={17} color={colors.text} style={{ marginRight: 6 }} />
+            <Text style={{ fontSize: 14, fontWeight: '600', color: colors.text }}>
+              Priority Reminder
+            </Text>
+          </View>
+          <Text style={{ fontSize: 12, color: colors.textMuted, marginTop: 2 }}>
             High-importance channel that bypasses DND settings
           </Text>
         </View>
         <Switch
           value={priorityReminder}
           onValueChange={setPriorityReminder}
-          trackColor={{ false: '#767577', true: '#4F46E5' }}
-          thumbColor={priorityReminder ? '#fff' : '#f4f3f4'}
+          trackColor={{ false: colors.border, true: colors.primary }}
+          thumbColor="#FFFFFF"
         />
       </View>
 
@@ -373,68 +407,81 @@ export default function CreateTaskScreen({ route, navigation }: any) {
           alignItems: 'center',
           justifyContent: 'space-between',
           borderWidth: 1,
-          borderColor: '#ddd',
+          borderColor: colors.border,
+          backgroundColor: colors.surface,
           borderRadius: 10,
           padding: 12,
           marginBottom: 16,
         }}
       >
         <View style={{ flex: 1, paddingRight: 8 }}>
-          <Text style={{ fontSize: 14, fontWeight: '600', color: '#111' }}>
-            Sync to Calendar 📅
-          </Text>
-          <Text style={{ fontSize: 12, color: '#888', marginTop: 2 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <Ionicons name="calendar-outline" size={17} color={colors.text} style={{ marginRight: 6 }} />
+            <Text style={{ fontSize: 14, fontWeight: '600', color: colors.text }}>
+              Sync to Calendar
+            </Text>
+          </View>
+          <Text style={{ fontSize: 12, color: colors.textMuted, marginTop: 2 }}>
             Automatically add this task to your device calendar
           </Text>
         </View>
         <Switch
           value={calendarSync}
           onValueChange={handleCalendarSyncChange}
-          trackColor={{ false: '#767577', true: '#4F46E5' }}
-          thumbColor={calendarSync ? '#fff' : '#f4f3f4'}
+          trackColor={{ false: colors.border, true: colors.primary }}
+          thumbColor="#FFFFFF"
         />
       </View>
 
       {/* Recurrence Selection */}
-      <Text style={{ fontSize: 12, color: '#888', marginBottom: 4 }}>Repeat (optional)</Text>
+      <Text style={{ fontSize: 12, color: colors.textMuted, marginBottom: 4 }}>Repeat (optional)</Text>
       <TouchableOpacity
         onPress={() => setShowRecurrenceModal(true)}
+        accessibilityRole="button"
         style={{
           borderWidth: 1,
-          borderColor: '#ddd',
+          borderColor: colors.border,
+          backgroundColor: colors.surface,
           borderRadius: 10,
           padding: 12,
           marginBottom: 24,
         }}
       >
-        <Text>{recurrenceLabel}</Text>
+        <Text style={{ color: colors.text }}>{recurrenceLabel}</Text>
       </TouchableOpacity>
 
       {/* Recurrence Modal */}
-      <Modal visible={showRecurrenceModal} transparent animationType="slide">
+      <Modal
+        visible={showRecurrenceModal}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setShowRecurrenceModal(false)}
+      >
         <TouchableOpacity
-          style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.4)' }}
+          style={{ flex: 1, backgroundColor: colors.overlay }}
           onPress={() => setShowRecurrenceModal(false)}
         >
           <View
             style={{
               marginTop: 'auto',
-              backgroundColor: '#fff',
+              backgroundColor: colors.surface,
               borderTopLeftRadius: 20,
               borderTopRightRadius: 20,
               paddingBottom: 24,
             }}
           >
-            {RECURRENCE_OPTIONS.map((opt) => (
+            {RECURRENCE_OPTIONS.map((opt, index) => (
               <TouchableOpacity
                 key={opt.value}
                 onPress={() => {
                   setRecurrence(opt.value);
                   setShowRecurrenceModal(false);
                 }}
-                style={{ padding: 16, borderTopWidth: 1, borderTopColor: '#F1F1F5' }}
+                accessibilityRole="radio"
+                accessibilityState={{ selected: opt.value === recurrence }}
+                style={{ padding: 16, borderTopWidth: index === 0 ? 0 : 1, borderTopColor: colors.border }}
               >
-                <Text style={{ fontWeight: opt.value === recurrence ? '700' : '400' }}>
+                <Text style={{ fontWeight: opt.value === recurrence ? '700' : '400', color: colors.text }}>
                   {opt.label}
                 </Text>
               </TouchableOpacity>
@@ -444,20 +491,11 @@ export default function CreateTaskScreen({ route, navigation }: any) {
       </Modal>
 
       {/* Save Button */}
-      <TouchableOpacity
-        onPress={handleSave}
-        disabled={saving}
-        style={{
-          backgroundColor: '#4F46E5',
-          borderRadius: 10,
-          padding: 16,
-          alignItems: 'center',
-          marginBottom: 40,
-          opacity: saving ? 0.6 : 1,
-        }}
-      >
-        <Text style={{ color: '#fff', fontWeight: '600' }}>{saving ? 'Saving…' : 'Save task'}</Text>
-      </TouchableOpacity>
+      <View style={{ marginBottom: 40 }}>
+        <Button label="Save task" onPress={handleSave} loading={saving} />
+      </View>
     </ScrollView>
+    </KeyboardAvoidingView>
+    </SafeAreaView>
   );
 }

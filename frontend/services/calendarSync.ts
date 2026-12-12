@@ -121,3 +121,24 @@ export async function removeTaskFromCalendar(taskId: string): Promise<void> {
     await AsyncStorage.removeItem(key);
   }
 }
+
+export async function removeAllSyncedEvents(): Promise<void> {
+  if (Platform.OS === 'web') return;
+
+  const keys = await AsyncStorage.getAllKeys();
+  const eventKeys = keys.filter((key) => key.startsWith(EVENT_KEY_PREFIX));
+  const pairs = await AsyncStorage.multiGet(eventKeys);
+  try {
+    // Removing a sync never prompts the user for permission.
+    const { status } = await Calendar.getCalendarPermissionsAsync();
+    if (status === 'granted') {
+      await Promise.allSettled(
+        pairs.map(([, eventId]) =>
+          eventId ? Calendar.deleteEventAsync(eventId) : Promise.resolve(),
+        ),
+      );
+    }
+  } finally {
+    await AsyncStorage.multiRemove([...eventKeys, TARGET_CALENDAR_KEY]);
+  }
+}

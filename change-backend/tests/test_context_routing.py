@@ -142,6 +142,42 @@ class FollowUpTests(unittest.TestCase):
         )
         self.assertTrue(p.action_intent)
 
+    def test_priority_changes_are_action_requests(self):
+        for message in (
+            "Set my portfolio task to high priority",
+            "Change the gym task priority to low",
+            "Mark my rent task priority high",
+        ):
+            self.assertTrue(is_action_request(message), message)
+        for message in (
+            "I changed my mind about priorities",
+            "Sunset priority boarding is confusing",
+            "What should my priorities be today?",
+        ):
+            self.assertFalse(is_action_request(message), message)
+
+    def test_numbered_selection_reply_inherits_action_eligibility(self):
+        previous_question = "Set my portfolio task to high priority."
+        previous_response = "Which one would you like to set to high priority?"
+        for message in ("2", "number 2", "the second one", "The website one."):
+            with self.subTest(message=message):
+                p = plan_sources(
+                    message,
+                    previous_question=previous_question,
+                    previous_response=previous_response,
+                    task_titles=TITLES,
+                )
+                self.assertTrue(p.action_intent)
+
+    def test_numbered_reply_without_action_context_is_not_eligible(self):
+        p = plan_sources(
+            "2",
+            previous_question="What should I focus on?",
+            previous_response="How does that sound?",
+            task_titles=TITLES,
+        )
+        self.assertFalse(p.action_intent)
+
     def test_short_answer_without_action_clarification_is_not_eligible(self):
         p = plan_sources(
             "Today by 6 pm",

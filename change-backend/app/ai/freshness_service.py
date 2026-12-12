@@ -50,6 +50,16 @@ class DataFreshness:
         return f"{days} days ago"
 
 
+def effective_timezone_name(user) -> str:
+    """Best-known timezone for a loaded user, without a database query.
+
+    Route entries holding the authenticated User must pass this down
+    instead of None: re-resolving a value we already hold costs a full
+    pooler round trip per call, and chat fans out to three resolves.
+    """
+    return user.last_active_timezone or DEFAULT_TIMEZONE
+
+
 async def resolve_user_timezone(
     db: AsyncSession,
     user_id: uuid.UUID,
@@ -87,16 +97,6 @@ def _days_since(
     return max((local_today - activity_date).days, 0)
 
 
-async def _latest_activity_days(
-    db: AsyncSession,
-    statement,
-    user_timezone: ZoneInfo,
-    local_today: date,
-) -> int | None:
-    result = await db.execute(statement)
-    return _days_since(result.scalar_one_or_none(), user_timezone, local_today)
-
-
 async def compute_data_freshness(
     db: AsyncSession,
     user_id: uuid.UUID,
@@ -123,24 +123,26 @@ async def compute_data_freshness(
         ),
     ).subquery("task_activity")
 
-    days_tasks = await _latest_activity_days(
-        db,
-        select(func.max(task_activity.c.activity_at)),
-        user_timezone,
-        local_today,
-    )
-    days_checkin = await _latest_activity_days(
-        db,
-        select(func.max(CheckIn.created_at)).where(CheckIn.user_id == user_id),
-        user_timezone,
-        local_today,
-    )
-    days_dump = await _latest_activity_days(
-        db,
-        select(func.max(BrainDump.created_at)).where(BrainDump.user_id == user_id),
-        user_timezone,
-        local_today,
-    )
+    # One round trip for all three recency signals: each MAX is a scalar
+    # subquery over the same user-scoped sources as before, so RLS and the
+    # resulting values are unchanged.
+    row = (
+        await db.execute(
+            select(
+                select(func.max(task_activity.c.activity_at)).scalar_subquery(),
+                select(func.max(CheckIn.created_at))
+                .where(CheckIn.user_id == user_id)
+                .scalar_subquery(),
+                select(func.max(BrainDump.created_at))
+                .where(BrainDump.user_id == user_id)
+                .scalar_subquery(),
+            )
+        )
+    ).one()
+    task_max, checkin_max, dump_max = row
+    days_tasks = _days_since(task_max, user_timezone, local_today)
+    days_checkin = _days_since(checkin_max, user_timezone, local_today)
+    days_dump = _days_since(dump_max, user_timezone, local_today)
 
     best = min(
         (days for days in (days_tasks, days_checkin, days_dump) if days is not None),

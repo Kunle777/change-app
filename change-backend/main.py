@@ -6,7 +6,6 @@ import uuid
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from sqlalchemy import select
@@ -68,7 +67,20 @@ async def log_requests(request: Request, call_next):
 
 
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+
+@app.exception_handler(RateLimitExceeded)
+async def rate_limit_exceeded_handler(request: Request, exc: RateLimitExceeded):
+    request_id = getattr(request.state, "request_id", "unknown")
+    return JSONResponse(
+        status_code=429,
+        headers={"X-Request-ID": request_id},
+        content={
+            "code": "rate_limited",
+            "message": "Too many requests. Please wait a moment and try again.",
+            "request_id": request_id,
+        },
+    )
 
 
 @app.exception_handler(AIRequestError)

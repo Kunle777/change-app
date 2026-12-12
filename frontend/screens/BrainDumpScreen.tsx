@@ -29,6 +29,7 @@ import { BrainDump } from '../types/brainDump';
 
 const SAVE_ERROR = "Couldn't save that. Check your connection and try again.";
 const LOAD_ERROR = "Couldn't load your dumps. Pull down to try again.";
+const VOICE_ERROR = "Couldn't catch that. Try speaking again.";
 
 export default function BrainDumpScreen() {
   const colors = useColors();
@@ -50,6 +51,7 @@ export default function BrainDumpScreen() {
   const [loadingDumps, setLoadingDumps] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
+  const [voiceFailed, setVoiceFailed] = useState(false);
 
   const [activeDump, setActiveDump] = useState<BrainDump | null>(null);
   const [sheetVisible, setSheetVisible] = useState(false);
@@ -98,6 +100,7 @@ export default function BrainDumpScreen() {
     setContent(text.slice(0, 1000));
     setSource('voice');
     setSaveFailed(false);
+    setVoiceFailed(false);
   };
 
   const onRefresh = async () => {
@@ -247,7 +250,10 @@ export default function BrainDumpScreen() {
               paddingTop: 10,
             }}
           >
-            <VoiceCaptureButton onTranscript={handleVoiceTranscript} />
+            <VoiceCaptureButton
+              onTranscript={handleVoiceTranscript}
+              onError={() => setVoiceFailed(true)}
+            />
             <Text
               maxFontSizeMultiplier={1.2}
               style={{
@@ -300,6 +306,16 @@ export default function BrainDumpScreen() {
             style={{ color: colors.danger, fontSize: 13, lineHeight: 18, marginBottom: 10 }}
           >
             {SAVE_ERROR}
+          </Text>
+        ) : null}
+
+        {voiceFailed && !saveFailed ? (
+          <Text
+            accessibilityRole="alert"
+            maxFontSizeMultiplier={1.4}
+            style={{ color: colors.danger, fontSize: 13, lineHeight: 18, marginBottom: 10 }}
+          >
+            {VOICE_ERROR}
           </Text>
         ) : null}
 

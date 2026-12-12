@@ -21,10 +21,11 @@ import {
   sendChatMessage,
   AIClientError,
 } from '../services/ai';
-import type { ChatConversation, PendingChatAction } from '../services/ai';
+import type { ChatConversation } from '../services/ai';
 import { supabase } from '../services/supabase';
 import { getMyProfile } from '../services/users';
 import { formatClock } from '../utils/chatFormat';
+import { mapConversationMessages, outcomeText } from '../utils/chatMessages';
 import { useColors } from '../theme/colors';
 
 const NEW_CONVERSATION = 'new';
@@ -33,45 +34,14 @@ const HISTORY_ERROR = "We couldn't load your conversations. Please try again.";
 
 const activeKey = (userId: string) => `elvyn_ai_active_conversation:${userId}`;
 
-function mapConversationMessages(
-  detail: Awaited<ReturnType<typeof getChatConversation>>,
-  pendingActions: PendingChatAction[],
-): ChatMessage[] {
-  const pendingById = new Map(pendingActions.map((action) => [action.id, action]));
-  const mapped = detail.messages.flatMap((turn) => {
-    const time = formatClock(turn.created_at);
-    const pending = turn.pending_action_id
-      ? pendingById.get(turn.pending_action_id)
-      : undefined;
-    return [
-      { id: `${turn.id}-user`, role: 'user' as const, text: turn.question, timestamp: time },
-      {
-        id: `${turn.id}-ai`,
-        role: 'ai' as const,
-        text: turn.response,
-        timestamp: time,
-        pendingActionId: turn.pending_action_id ?? undefined,
-        pendingActionSummary: pending?.summary,
-        pendingActionStatus: pending?.status ?? (turn.pending_action_id ? 'invalid' : undefined),
-      },
-    ];
-  });
-  for (const turn of detail.messages) {
-    if (!turn.resolved_action_id || !turn.resolved_action_status) continue;
-    const proposedMessage = mapped.find(
-      (message) => message.role === 'ai' && message.pendingActionId === turn.resolved_action_id,
-    );
-    if (proposedMessage) proposedMessage.pendingActionStatus = turn.resolved_action_status;
-  }
-  return mapped;
-}
-
 export default function AIScreen() {
   const colors = useColors();
   const insets = useSafeAreaInsets();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [decidingId, setDecidingId] = useState<string | null>(null);
+  const decidingRef = useRef<string | null>(null);
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [conversations, setConversations] = useState<ChatConversation[]>([]);
   const [historyVisible, setHistoryVisible] = useState(false);
@@ -83,30 +53,73 @@ export default function AIScreen() {
 
   useEffect(() => {
     let active = true;
-    (async () => {
-      try {
-        const profile = await getMyProfile();
+    // Name and conversation restore are independent; run them together.
+    void getMyProfile().then(
+      (profile) => {
         if (active) setFirstName(profile.first_name ?? '');
-      } catch {
+      },
+      () => {
         /* greeting works without a name */
-      }
+      },
+    );
+    (async () => {
+      const failRestore = (text: string) => {
+        if (!active) return;
+        setMessages([{
+          id: `restore-failed-${Date.now()}`,
+          role: 'ai',
+          text,
+          timestamp: formatClock(new Date()),
+        }]);
+      };
       try {
         const { data, error } = await supabase.auth.getUser();
         if (error || !data.user) return;
         const stored = await AsyncStorage.getItem(activeKey(data.user.id));
         if (stored === NEW_CONVERSATION) return;
-        const available = await getChatConversations();
+        let available: ChatConversation[] = [];
+        try {
+          available = await getChatConversations();
+        } catch (error) {
+          console.log('Restore history list failed:', error);
+          if (!stored) {
+            failRestore("I couldn't load your conversations. Start a new chat below or try again in a moment.");
+            return;
+          }
+        }
         if (!active) return;
         setConversations(available);
         const targetId = stored ?? available[0]?.id;
         if (!targetId) return;
-        const [detail, pending] = await Promise.all([getChatConversation(targetId), getPendingChatActions(targetId)]);
+        const [detailResult, pendingResult] = await Promise.allSettled([
+          getChatConversation(targetId),
+          getPendingChatActions(targetId),
+        ]);
         if (!active) return;
-        setConversationId(detail.id);
-        setMessages(mapConversationMessages(detail, pending));
-        if (stored === null) await AsyncStorage.setItem(activeKey(data.user.id), detail.id);
+        if (detailResult.status === 'rejected') {
+          console.log('Restore conversation failed:', detailResult.reason);
+          failRestore("I couldn't load your last conversation. Start a new chat below or open history to retry.");
+          return;
+        }
+        const pendingFailed = pendingResult.status === 'rejected';
+        if (pendingFailed) console.log('Restore pending actions failed:', pendingResult.reason);
+        setConversationId(detailResult.value.id);
+        setMessages(mapConversationMessages(
+          detailResult.value,
+          pendingFailed ? [] : pendingResult.value,
+          pendingFailed,
+        ));
+        if (stored === null) {
+          try {
+            await AsyncStorage.setItem(activeKey(data.user.id), detailResult.value.id);
+          } catch (error) {
+            console.log('Could not remember active conversation:', error);
+            setHistoryError('We couldn\u2019t save the open conversation. Your chats are safe; the app may reopen an older one next time.');
+          }
+        }
       } catch (error) {
         console.log('Restore conversation failed:', error);
+        failRestore("I couldn't load your last conversation. Start a new chat below or open history to retry.");
       } finally {
         if (active) setRestoring(false);
       }
@@ -156,7 +169,10 @@ export default function AIScreen() {
           sources: result.memory_sources ?? [],
           pendingActionId: result.pending_action_id ?? undefined,
           pendingActionSummary: result.pending_action_summary ?? undefined,
-          pendingActionStatus: result.pending_action_id ? 'pending' : undefined,
+          pendingActionKind: result.pending_action_kind ?? null,
+          pendingActionStatus: result.pending_action_id
+            ? (result.pending_action_kind === 'select_task' ? 'selecting' : 'pending')
+            : undefined,
         });
         if (result.resolved_action_id && result.resolved_action_status) {
           setMessages((prev) => prev.map((item) => (
@@ -188,31 +204,30 @@ export default function AIScreen() {
   };
 
   const decide = async (message: ChatMessage, confirm: boolean) => {
-    if (sending || !message.pendingActionId) return;
-    setSending(true);
+    if (
+      decidingRef.current !== null
+      || !message.pendingActionId
+      || message.pendingActionStatus !== 'pending'
+    ) return;
+    decidingRef.current = message.pendingActionId;
+    setDecidingId(message.pendingActionId);
     try {
       const result = confirm ? await confirmChatAction(message.pendingActionId) : await rejectChatAction(message.pendingActionId);
       const displayedStatus = result.status === 'error' && result.retryable
         ? 'pending'
         : result.status;
       setMessages((prev) => prev.map((m) => (m.id === message.id ? { ...m, pendingActionStatus: displayedStatus } : m)));
-      const followUp: Record<string, string> = {
-        created: `Done. I added${result.title ? ` "${result.title}"` : ' the task'}.`,
-        updated: `Done. I updated${result.title ? ` "${result.title}"` : ' the task'}.`,
-        cancelled: `Done. I cancelled${result.title ? ` "${result.title}"` : ' the task'}.`,
-        rejected: 'No problem. Nothing was changed.',
-        expired: 'That one expired. Ask me again and I will set it up fresh.',
-        stale: 'That task changed in the meantime. Ask me again and I will use the latest version.',
-        error: result.retryable
-          ? "I couldn't complete that yet. Please check the details and try confirming again."
-          : "That action is no longer available. Ask me to prepare it again if you still want it.",
-      };
-      push({ role: 'ai', text: followUp[result.status] ?? "That couldn't be completed. Please try again." });
+      push({
+        role: 'ai',
+        text: outcomeText(result.status, result.title ?? null, result.retryable)
+          ?? "That couldn't be completed. Please try again.",
+      });
     } catch (error) {
       console.log('Pending action failed:', error);
       push({ role: 'ai', text: "That didn't go through. Please try again in a moment." });
     } finally {
-      setSending(false);
+      decidingRef.current = null;
+      setDecidingId(null);
     }
   };
 
@@ -253,11 +268,29 @@ export default function AIScreen() {
     setLoadingHistory(true);
     setHistoryError(null);
     try {
-      const [detail, pending] = await Promise.all([getChatConversation(id), getPendingChatActions(id)]);
-      await rememberConversation(detail.id);
-      setConversationId(detail.id);
-      setMessages(mapConversationMessages(detail, pending));
+      const [detailResult, pendingResult] = await Promise.allSettled([
+        getChatConversation(id),
+        getPendingChatActions(id),
+      ]);
+      if (detailResult.status === 'rejected') throw detailResult.reason;
+      const pendingFailed = pendingResult.status === 'rejected';
+      if (pendingFailed) console.log('Pending actions failed:', pendingResult.reason);
+      setConversationId(detailResult.value.id);
+      setMessages(mapConversationMessages(
+        detailResult.value,
+        pendingFailed ? [] : pendingResult.value,
+        pendingFailed,
+      ));
       setHistoryVisible(false);
+      try {
+        await rememberConversation(detailResult.value.id);
+      } catch (error) {
+        console.log('Could not remember active conversation:', error);
+        setHistoryError('We couldn\u2019t save the open conversation. Your chats are safe; the app may reopen an older one next time.');
+      }
+      if (pendingFailed) {
+        setHistoryError('That chat opened, but proposal statuses could not be loaded. Open it again to retry.');
+      }
     } catch (error) {
       console.log('Open conversation failed:', error);
       setHistoryError("We couldn't open that conversation. Please try again.");
@@ -302,7 +335,7 @@ export default function AIScreen() {
         </View>
         <TouchableOpacity
           onPress={openHistory}
-          disabled={sending || restoring}
+          disabled={sending || restoring || decidingId !== null}
           accessibilityLabel="Conversation history"
           style={{ padding: 8, marginRight: 4 }}
         >
@@ -310,7 +343,7 @@ export default function AIScreen() {
         </TouchableOpacity>
         <TouchableOpacity
           onPress={() => void newChat()}
-          disabled={sending}
+          disabled={sending || decidingId !== null}
           accessibilityLabel="New chat"
           style={{ padding: 8 }}
         >
@@ -343,7 +376,7 @@ export default function AIScreen() {
               <ChatBubble
                 message={item}
                 showAvatar={lastAiIndex(index)}
-                busy={sending}
+                busy={decidingId !== null && decidingId === item.pendingActionId}
                 onConfirm={(m) => void decide(m, true)}
                 onReject={(m) => void decide(m, false)}
                 onRetry={retry}

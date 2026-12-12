@@ -114,7 +114,7 @@ export default function CheckInScreen({ route, navigation }: Props) {
 
   if (response) {
     return (
-      <View style={{ flex: 1, backgroundColor: colors.background, padding: 28, justifyContent: 'center' }}>
+      <View style={{ flex: 1, backgroundColor: colors.background, padding: 28, paddingTop: insets.top + 28, paddingBottom: insets.bottom + 28, justifyContent: 'center' }}>
         <View style={{ alignItems: 'center' }}>
           <ElvynMascot variant={mascotFor(mood)} size={120} />
           <Text style={{ color: colors.text, fontSize: 17, lineHeight: 25, textAlign: 'center', marginTop: 20, marginBottom: 32 }}>

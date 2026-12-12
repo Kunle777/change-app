@@ -31,12 +31,11 @@ class FreshnessServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_task_activity_includes_events_outbox_and_task_timestamps(self):
         now = datetime.now(timezone.utc)
-        results = [
-            SimpleNamespace(scalar_one_or_none=Mock(return_value=now)),
-            SimpleNamespace(scalar_one_or_none=Mock(return_value=None)),
-            SimpleNamespace(scalar_one_or_none=Mock(return_value=None)),
-        ]
-        db = SimpleNamespace(execute=AsyncMock(side_effect=results))
+        db = SimpleNamespace(
+            execute=AsyncMock(
+                return_value=SimpleNamespace(one=Mock(return_value=(now, None, None)))
+            )
+        )
 
         freshness = await freshness_service.compute_data_freshness(
             db,
@@ -44,12 +43,15 @@ class FreshnessServiceTests(unittest.IsolatedAsyncioTestCase):
             "Africa/Lagos",
         )
 
+        self.assertEqual(db.execute.await_count, 1)
         task_query = str(db.execute.await_args_list[0].args[0]).lower()
         self.assertIn("task_events", task_query)
         self.assertIn("task_event_outbox", task_query)
         self.assertIn("tasks.created_at", task_query)
         self.assertIn("tasks.completed_at", task_query)
         self.assertIn("tasks.deleted_at", task_query)
+        self.assertIn("checkins.created_at", task_query)
+        self.assertIn("brain_dumps.created_at", task_query)
         self.assertEqual(freshness.days_since_task_activity, 0)
         self.assertEqual(freshness.tier, FreshnessTier.FRESH)
 

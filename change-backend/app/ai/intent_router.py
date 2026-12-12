@@ -116,6 +116,11 @@ _BEHAVIOR_CUE = re.compile(
     r"procrastinating)|why do i keep|every time|how (am|have) i been doing|my progress)\b",
     re.I,
 )
+_PROGRESS_CUE = re.compile(
+    r"\b(progress|streaks?|wins?|achiev\w*|how (am|have) i been doing|"
+    r"what have i (done|accomplished)|my consistency)\b",
+    re.I,
+)
 _MOOD_CUE = re.compile(
     r"\b(feel(ing|s)?|mood|check-?ins?|stress(ed)?|anxious|overwhelm\w*|tired|energy|"
     r"motivat\w*|burn(ed|t)? ?out)\b",
@@ -127,7 +132,10 @@ _ACTION_CUE = re.compile(
     r"cancel|delete|remove|rename|bump)\b|\bremind me\b|\badd (a |an |this |it )?"
     r"(task|reminder|to my)\b"
     r"|\bput (it|this|that)\b.{0,20}\b(list|tasks?)\b"
-    r"|\bdon'?t let me forget\b|\bnote (this|that) down\b|\bwrite (this|that) down\b",
+    r"|\bdon'?t let me forget\b|\bnote (this|that) down\b|\bwrite (this|that) down\b"
+    # Priority changes name no action verb ("Set X to high priority") but are
+    # task updates all the same; without this the tool policy never sees them.
+    r"|\b(set|change|mark) .{0,30}\bpriority\b",
     re.I,
 )
 _STOP_WORDS = frozenset(
@@ -197,6 +205,7 @@ class SourcePlan:
     need_memory: bool
     memory_source_types: tuple[str, ...] | None = None
     action_intent: bool = False
+    need_progress: bool = False
 
 
 def detect_intent(message: str) -> str:
@@ -306,6 +315,7 @@ def plan_sources(
         or (struggle and mood)
         or (intent == "emotional_coaching" and mood)
     )
+    need_progress = intent == "daily_review" or bool(_PROGRESS_CUE.search(text))
 
     memory_types: tuple[str, ...] | None = None
     if need_memory and (intent in ("feeling", "date_browse") or (mood and intent not in ("recall",))):
@@ -321,6 +331,7 @@ def plan_sources(
         need_memory=need_memory,
         memory_source_types=memory_types,
         action_intent=action,
+        need_progress=need_progress,
     )
     if previous_question and is_follow_up(text):
         # A short follow-up ("and the week before?") continues the previous topic, so it
@@ -335,6 +346,7 @@ def plan_sources(
                 need_memory=plan.need_memory or previous.need_memory,
                 memory_source_types=plan.memory_source_types or previous.memory_source_types,
                 action_intent=action,
+                need_progress=plan.need_progress or previous.need_progress,
             )
     return plan
 

@@ -10,9 +10,11 @@ import {
   SafeAreaView,
 } from 'react-native';
 import * as Localization from 'expo-localization';
+import { Ionicons } from '@expo/vector-icons';
 import { updateCountry } from '../services/users';
+import { useColors, type ThemeColors } from '../theme/colors';
 
-const COUNTRIES = [
+export const COUNTRIES = [
   { code: 'AF', name: 'Afghanistan' },
   { code: 'AL', name: 'Albania' },
   { code: 'DZ', name: 'Algeria' },
@@ -211,12 +213,17 @@ const COUNTRIES = [
   { code: 'ZW', name: 'Zimbabwe' },
 ];
 
-export default function CountryConfirmScreen({ navigation }: any) {
-  const [selected, setSelected] = useState<string | null>(null);
+export default function CountryConfirmScreen({ navigation, route }: any) {
+  const colors = useColors();
+  const styles = makeStyles(colors);
+  const incoming: string | undefined = route.params?.current;
+  const [selected, setSelected] = useState<string | null>(incoming ?? null);
   const [search, setSearch] = useState('');
   const [saving, setSaving] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
 
   useEffect(() => {
+    if (incoming) return;
     const locales = Localization.getLocales();
     const deviceRegion = locales[0]?.regionCode;
     const match = COUNTRIES.find((c) => c.code === deviceRegion);
@@ -230,11 +237,14 @@ export default function CountryConfirmScreen({ navigation }: any) {
   async function handleConfirm() {
     if (!selected) return;
     setSaving(true);
+    setSaveFailed(false);
     try {
       await updateCountry(selected);
-      navigation.replace('MainTabs');
+      if (navigation.canGoBack()) navigation.goBack();
+      else navigation.replace('MainTabs');
     } catch (err) {
       console.log('Failed to save country:', err);
+      setSaveFailed(true);
     } finally {
       setSaving(false);
     }
@@ -243,6 +253,17 @@ export default function CountryConfirmScreen({ navigation }: any) {
   return (
     <SafeAreaView style={styles.container}>
       <View style={styles.header}>
+        {navigation.canGoBack() ? (
+          <TouchableOpacity
+            onPress={() => navigation.goBack()}
+            hitSlop={12}
+            accessibilityRole="button"
+            accessibilityLabel="Back"
+            style={{ marginBottom: 12 }}
+          >
+            <Ionicons name="arrow-back" size={24} color={colors.text} />
+          </TouchableOpacity>
+        ) : null}
         <Text style={styles.title}>Where are you based?</Text>
         <Text style={styles.subtitle}>
           We use this to show you the right features — you can change it later in Settings.
@@ -250,7 +271,7 @@ export default function CountryConfirmScreen({ navigation }: any) {
         <TextInput
           style={styles.searchInput}
           placeholder="Search country..."
-          placeholderTextColor="#999"
+          placeholderTextColor={colors.textMuted}
           value={search}
           onChangeText={setSearch}
         />
@@ -277,9 +298,18 @@ export default function CountryConfirmScreen({ navigation }: any) {
       />
 
       <View style={styles.footer}>
+        {saveFailed ? (
+          <Text
+            accessibilityRole="alert"
+            style={{ color: colors.danger, fontSize: 13, textAlign: 'center', marginBottom: 10 }}
+          >
+            Couldn&apos;t save your country. Check your connection and try again.
+          </Text>
+        ) : null}
         <TouchableOpacity
           onPress={handleConfirm}
           disabled={!selected || saving}
+          accessibilityRole="button"
           style={[styles.button, (!selected || saving) && styles.buttonDisabled]}
         >
           {saving ? (
@@ -293,10 +323,10 @@ export default function CountryConfirmScreen({ navigation }: any) {
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (colors: ThemeColors) => StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#fff',
+    backgroundColor: colors.background,
   },
   header: {
     paddingHorizontal: 20,
@@ -305,12 +335,12 @@ const styles = StyleSheet.create({
   },
   title: {
     fontSize: 22,
-    fontWeight: '700',
-    color: '#111',
+    fontWeight: '800',
+    color: colors.text,
   },
   subtitle: {
     fontSize: 14,
-    color: '#666',
+    color: colors.textMuted,
     marginTop: 6,
     marginBottom: 16,
     lineHeight: 20,
@@ -319,11 +349,11 @@ const styles = StyleSheet.create({
     height: 48,
     borderRadius: 10,
     borderWidth: 1,
-    borderColor: '#E5E7EB',
-    backgroundColor: '#F9FAFB',
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
     paddingHorizontal: 16,
     fontSize: 15,
-    color: '#111',
+    color: colors.text,
   },
   listContainer: {
     paddingHorizontal: 20,
@@ -333,29 +363,29 @@ const styles = StyleSheet.create({
     padding: 16,
     borderRadius: 10,
     borderWidth: 1,
-    borderColor: '#E5E7EB',
-    backgroundColor: '#fff',
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
     marginBottom: 8,
   },
   countryCardSelected: {
-    borderColor: '#4F46E5',
-    backgroundColor: '#EEF0FF',
+    borderColor: colors.primary,
+    backgroundColor: colors.primarySoft,
   },
   countryText: {
     fontSize: 16,
-    color: '#374151',
+    color: colors.text,
   },
   countryTextSelected: {
     fontWeight: '600',
-    color: '#4F46E5',
+    color: colors.primary,
   },
   footer: {
     padding: 20,
     borderTopWidth: 1,
-    borderTopColor: '#F3F4F6',
+    borderTopColor: colors.border,
   },
   button: {
-    backgroundColor: '#4F46E5',
+    backgroundColor: colors.primary,
     borderRadius: 10,
     paddingVertical: 16,
     alignItems: 'center',

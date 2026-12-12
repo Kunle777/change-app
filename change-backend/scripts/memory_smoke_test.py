@@ -12,6 +12,7 @@ load_dotenv()
 from sqlalchemy import text  # noqa: E402
 
 from app.database import AsyncSessionLocal  # noqa: E402
+from app.db_context import set_request_user  # noqa: E402
 from app.memory.service import search_chunks, store_chunk  # noqa: E402
 
 
@@ -35,6 +36,7 @@ async def main() -> None:
     chunks_committed = False
 
     async with AsyncSessionLocal() as db:
+        await set_request_user(db, user_id)
         try:
             for (content, days_ago), source_id in zip(SAMPLES, source_ids):
                 await store_chunk(

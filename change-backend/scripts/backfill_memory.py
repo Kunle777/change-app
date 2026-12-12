@@ -7,6 +7,7 @@ import asyncio
 import logging
 
 from app.database import AsyncSessionLocal
+from app.db_context import maintenance_job
 from app.memory.indexer import sweep_memory_index
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -19,7 +20,8 @@ async def main() -> None:
     total = {"indexed": 0, "failed": 0, "orphans_deleted": 0, "reembedded": 0}
     async with AsyncSessionLocal() as db:
         log.info("Starting memory backfill (batch size %d) …", BATCH)
-        stats = await sweep_memory_index(db, limit=BATCH)
+        async with maintenance_job(db, "app.memory.tasks.sweep_memory_index_job"):
+            stats = await sweep_memory_index(db, limit=BATCH)
         for key in total:
             total[key] += stats.get(key, 0)
 

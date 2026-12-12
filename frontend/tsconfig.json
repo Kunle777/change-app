@@ -4,6 +4,9 @@
     "strict": true,
     "jsx": "react-jsx",
     "moduleResolution": "bundler",
+    // @types auto-inclusion misses jest under this toolchain; name both
+    // global type packages explicitly so `npm run typecheck` covers tests.
+    "types": ["node", "jest"],
     "paths": {
       "@/*": ["./src/*"],
       "@/assets/*": ["./assets/*"]

@@ -4,5 +4,24 @@
   },
   "devDependencies": {
     "react-native-svg-transformer": "^1.5.3"
-  }
+  },
+  "name": "change-app",
+  "version": "1.0.0",
+  "description": "*A Personal Productivity & AI Coaching Companion App*",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Kunle777/change-app.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/Kunle777/change-app/issues"
+  },
+  "homepage": "https://github.com/Kunle777/change-app#readme"
 }

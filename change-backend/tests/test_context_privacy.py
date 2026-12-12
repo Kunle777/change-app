@@ -10,7 +10,7 @@ os.environ.setdefault(
     "postgresql+asyncpg://test:test@127.0.0.1:5432/change_app_test",
 )
 
-from app.ai.task_context import load_open_task_titles, load_task_facts  # noqa: E402
+from app.ai.task_context import load_open_tasks, load_task_facts  # noqa: E402
 from app.memory import policy, retrieval  # noqa: E402
 from app.memory.policy import MemoryAccess  # noqa: E402
 
@@ -108,7 +108,7 @@ class TaskScopingTests(unittest.IsolatedAsyncioTestCase):
     async def test_every_task_query_is_filtered_by_user(self):
         db = CapturingDB()
         await load_task_facts(db, USER, need_tasks=True, need_events=True, timezone_name="Africa/Lagos", now=NOW)
-        await load_open_task_titles(db, USER)
+        await load_open_tasks(db, USER)
         self.assertGreaterEqual(len(db.statements), 5)
         for statement, _ in db.statements:
             self.assertIn(USER, bound_values(statement), str(statement)[:120])
@@ -137,19 +137,70 @@ class OptOutTests(unittest.IsolatedAsyncioTestCase):
             async def execute(self, *_args, **_kwargs):
                 return SimpleNamespace(first=lambda: self.row)
 
-        ai_allowed = await policy.ai_processing_allowed(PermissionDB((True,)), USER)
-        memory_denied = await policy.memory_access(PermissionDB((False, True)), USER)
+        ai_allowed = await policy.ai_processing_allowed(PermissionDB((True, True)), USER)
+        consent_off = await policy.ai_processing_allowed(PermissionDB((False, True)), USER)
+        memory_denied = await policy.memory_access(PermissionDB((False, True, True)), USER)
         missing_memory_consent = await policy.memory_access(
-            PermissionDB((None, True)), USER
+            PermissionDB((None, True, True)), USER
         )
-        ai_disabled = await policy.ai_processing_allowed(PermissionDB((False,)), USER)
+        memory_ok_consent_off = await policy.memory_access(
+            PermissionDB((True, True, False)), USER
+        )
+        ai_disabled = await policy.ai_processing_allowed(PermissionDB((True, False)), USER)
         missing_user = await policy.ai_processing_allowed(PermissionDB(None), USER)
 
         self.assertTrue(ai_allowed.allowed)
+        self.assertEqual(ai_allowed.reason, "ok")
+        self.assertFalse(consent_off.allowed)
+        self.assertEqual(consent_off.reason, "consent_off")
         self.assertFalse(memory_denied.allowed)
+        self.assertEqual(memory_denied.reason, "memory_off")
         self.assertFalse(missing_memory_consent.allowed)
+        self.assertFalse(memory_ok_consent_off.allowed)
+        self.assertEqual(memory_ok_consent_off.reason, "consent_off")
         self.assertFalse(ai_disabled.allowed)
+        self.assertEqual(ai_disabled.reason, "ai_disabled")
         self.assertFalse(missing_user.allowed)
+        self.assertEqual(missing_user.reason, "no_user")
+
+
+class CombinedAccessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_combined_access_matches_the_separate_decisions(self):
+        class CountingDB:
+            def __init__(self, row):
+                self.row = row
+                self.calls = 0
+
+            async def execute(self, *_args, **_kwargs):
+                self.calls += 1
+                return SimpleNamespace(first=lambda: self.row)
+
+        rows = [
+            (True, True, True),
+            (False, True, True),
+            (True, False, True),
+            (True, True, False),
+            (None, True, True),
+            (True, None, True),
+            None,
+        ]
+        for row in rows:
+            db = CountingDB(row)
+            memory, ai = await policy.combined_access(db, USER)
+            expected_memory = await policy.memory_access(CountingDB(row), USER)
+            ai_row = None if row is None else (row[2], row[1])
+            expected_ai = await policy.ai_processing_allowed(CountingDB(ai_row), USER)
+            self.assertEqual(
+                (memory.allowed, memory.reason),
+                (expected_memory.allowed, expected_memory.reason),
+                f"memory mismatch for row {row}",
+            )
+            self.assertEqual(
+                (ai.allowed, ai.reason),
+                (expected_ai.allowed, expected_ai.reason),
+                f"ai mismatch for row {row}",
+            )
+            self.assertEqual(db.calls, 1, f"expected one lookup for row {row}")
 
 
 if __name__ == "__main__":

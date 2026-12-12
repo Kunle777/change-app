@@ -1,5 +1,8 @@
+import logging
 import uuid
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+
+logger = logging.getLogger(__name__)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -16,6 +19,9 @@ from app.braindump import service
 from app.tasks.schemas import TaskResponse
 from app.ai import service as ai_service
 from app.braindump.detector import looks_like_possible_task
+from app.memory.policy import ai_processing_allowed
+from app.ai.freshness_service import effective_timezone_name
+from app.users.security import limiter
 
 router = APIRouter(prefix="/api/braindump", tags=["Brain Dump"])
 
@@ -60,17 +66,31 @@ async def update_dump_route(
     return response
 
 @router.post("/{dump_id}/parse", response_model=ParseDumpResponse)
-async def parse_dump_route(dump_id: uuid.UUID, db=Depends(get_db), current_user=Depends(get_current_user)):
-    if not await ai_service.check_usage(db, current_user.id):
+@limiter.limit("20/minute")
+async def parse_dump_route(dump_id: uuid.UUID, request: Request, db=Depends(get_db), current_user=Depends(get_current_user)):
+    access = await ai_processing_allowed(db, current_user.id, user=current_user)
+    if not access.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="AI features are turned off for this account",
+        )
+    if not await ai_service.consume_usage(db, current_user.id):
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Daily AI limit reached")
 
     try:
-        result = await service.parse_dump(db, dump_id, current_user.id)
+        async with ai_service.guarded_usage(db, current_user.id):
+            result = await service.parse_dump(
+                db, dump_id, current_user.id,
+                effective_timezone_name(current_user),
+            )
     except ValueError as error:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(error)) from error
     if result is None:
+        try:
+            await ai_service.refund_usage(db, current_user.id)
+        except Exception:
+            logger.exception("AI usage refund failed")
         raise HTTPException(status_code=404, detail="Brain dump not found")
-    await ai_service.increment_usage(db, current_user.id)
     return {"suggestions": result}
 
 

@@ -1,25 +1,14 @@
 import { ActivityIndicator, Text, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useColors } from '../../theme/colors';
+import { resolvedCardLabel } from '../../utils/chatMessages';
 
 type Props = {
   summary: string;
-  status?: string; // 'pending' | resolved states from the API
+  status?: string; // 'pending' | 'selecting' | resolved/attention states from the API
   busy: boolean;
   onConfirm: () => void;
   onReject: () => void;
-};
-
-const RESOLVED_LABEL: Record<string, string> = {
-  created: 'Added',
-  updated: 'Updated',
-  cancelled: 'Cancelled',
-  rejected: 'Not changed',
-  expired: 'Expired — ask me again',
-  stale: 'Out of date — ask me again',
-  error: "Couldn't complete — ask me again",
-  invalid: 'No longer available — ask me again',
-  resolved: 'Done',
 };
 
 export default function PendingActionCard({ summary, status, busy, onConfirm, onReject }: Props) {
@@ -85,7 +74,7 @@ export default function PendingActionCard({ summary, status, busy, onConfirm, on
         </View>
       ) : (
         <Text style={{ color: colors.textMuted, fontSize: 12, marginTop: 8 }}>
-          {RESOLVED_LABEL[status ?? 'resolved'] ?? 'Done'}
+          {resolvedCardLabel(status)}
         </Text>
       )}
     </View>

@@ -22,6 +22,14 @@ TEST_DATABASE_NAME = (
 EMBEDDING = [1.0] + [0.0] * 767
 
 
+async def _as_user(db_or_conn, user_id):
+    """Declare RLS identity. Required on every transaction touching user tables."""
+    await db_or_conn.execute(
+        text("SELECT set_config('app.current_user_id', :u, true)"),
+        {"u": str(user_id)},
+    )
+
+
 @unittest.skipUnless(
     TEST_DATABASE_URL,
     "Set MEMORY_TEST_DATABASE_URL to a disposable, migrated PostgreSQL test database",
@@ -45,8 +53,12 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
             database_name = await conn.scalar(text("SELECT current_database()"))
             if "test" not in database_name.lower():
                 self.fail("Refusing to write to a database not named as a test database")
+            await _as_user(conn, self.user_id)
             await conn.execute(
-                text("INSERT INTO users (id) VALUES (:id)"),
+                text(
+                    "INSERT INTO users (id, personal_memory_enabled, ai_processing_enabled) "
+                    "VALUES (:id, true, true)"
+                ),
                 {"id": self.user_id},
             )
             await conn.execute(
@@ -62,6 +74,7 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         if not hasattr(self, "engine"):
             return
         async with self.engine.begin() as conn:
+            await _as_user(conn, self.user_id)
             await conn.execute(
                 text("DELETE FROM memory_chunks WHERE user_id = :user_id"),
                 {"user_id": self.user_id},
@@ -82,6 +95,7 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def add_brain_dump(self, content: str) -> None:
         async with self.engine.begin() as conn:
+            await _as_user(conn, self.user_id)
             await conn.execute(
                 text(
                     "INSERT INTO brain_dumps (id, user_id, content) "
@@ -96,6 +110,7 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def add_checkin(self, goal: str, reflection: str, ai_summary: str) -> None:
         async with self.engine.begin() as conn:
+            await _as_user(conn, self.user_id)
             await conn.execute(
                 text(
                     "INSERT INTO checkins "
@@ -115,6 +130,7 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         from app.memory.indexer import index_source
 
         async with self.sessions() as db:
+            await _as_user(db, self.user_id)
             return await index_source(
                 db,
                 source_type=source_type,
@@ -123,7 +139,8 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
 
     async def memory_rows(self) -> list[dict]:
-        async with self.engine.connect() as conn:
+        async with self.engine.begin() as conn:
+            await _as_user(conn, self.user_id)
             rows = (
                 await conn.execute(
                     text(
@@ -187,6 +204,7 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(indexer, "embed_texts", side_effect=mock_embedding):
             async with self.sessions() as db:
+                await _as_user(db, self.user_id)
                 indexing = asyncio.create_task(
                     indexer.index_source(
                         db,
@@ -197,6 +215,7 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 await asyncio.wait_for(embedding_started.wait(), timeout=10)
                 async with self.engine.begin() as conn:
+                    await _as_user(conn, self.user_id)
                     await conn.execute(
                         text("DELETE FROM brain_dumps WHERE id = :source_id"),
                         {"source_id": self.source_id},
@@ -206,7 +225,8 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         rows = await self.memory_rows()
         self.assertEqual(rows, [])
-        async with self.engine.connect() as conn:
+        async with self.engine.begin() as conn:
+            await _as_user(conn, self.user_id)
             source_exists = await conn.scalar(
                 text("SELECT EXISTS (SELECT 1 FROM brain_dumps WHERE id = :id)"),
                 {"id": self.source_id},
@@ -235,6 +255,7 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(indexer, "embed_texts", side_effect=mock_embedding):
             async with self.sessions() as db:
+                await _as_user(db, self.user_id)
                 initial_index = asyncio.create_task(
                     indexer.index_source(
                         db,
@@ -245,6 +266,7 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 await asyncio.wait_for(embedding_started.wait(), timeout=10)
                 async with self.engine.begin() as conn:
+                    await _as_user(conn, self.user_id)
                     await conn.execute(
                         text(
                             "UPDATE checkins SET goal_today = :goal, "
@@ -284,6 +306,7 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(await self.memory_rows()), 1)
 
             async with self.engine.begin() as conn:
+                await _as_user(conn, self.user_id)
                 await conn.execute(
                     text(
                         "UPDATE feature_entitlements SET ai_enabled = false "

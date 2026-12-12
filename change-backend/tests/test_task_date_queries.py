@@ -59,6 +59,7 @@ class TaskDateQueryTests(unittest.IsolatedAsyncioTestCase):
         db = SimpleNamespace(
             execute=AsyncMock(return_value=Result(user)),
             commit=AsyncMock(),
+            flush=AsyncMock(),
             refresh=AsyncMock(),
         )
 

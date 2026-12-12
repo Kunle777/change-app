@@ -10,8 +10,9 @@ from app.wins.schemas import WinCreate
 async def create_win(db: AsyncSession, user_id: uuid.UUID, data: WinCreate) -> Win:
     win = Win(user_id=user_id, description=data.description)
     db.add(win)
-    await db.commit()
+    await db.flush()
     await db.refresh(win)
+    await db.commit()
     return win
 
 

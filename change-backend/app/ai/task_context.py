@@ -292,11 +292,16 @@ async def _tasks_where(db: AsyncSession, statement) -> list[Task]:
     return list(result.scalars().all())
 
 
-async def load_open_task_titles(db: AsyncSession, user_id: UUID, limit: int = 50) -> list[str]:
-    """Titles of the user's own open tasks, used only to detect that a message names one."""
+async def load_open_tasks(
+    db: AsyncSession, user_id: UUID, limit: int = 50
+) -> list[Task] | None:
+    """The user's own open tasks: titles detect that a message names one, and
+    the rows are reused by load_task_facts so the open list is fetched once.
+    Returns None when the fetch itself fails so callers can retry
+    independently, exactly as the separate queries did before."""
     try:
         result = await db.execute(
-            select(Task.title)
+            select(Task)
             .where(
                 Task.user_id == user_id,
                 Task.is_deleted.is_(False),
@@ -305,10 +310,10 @@ async def load_open_task_titles(db: AsyncSession, user_id: UUID, limit: int = 50
             .order_by(Task.due_date.asc().nulls_last(), Task.created_at.desc())
             .limit(limit)
         )
-        return [title for title in result.scalars().all() if title]
+        return list(result.scalars().all())
     except Exception:
-        logger.warning("Could not load open task titles", exc_info=True)
-        return []
+        logger.warning("Could not load open tasks", exc_info=True)
+        return None
 
 
 async def load_task_facts(
@@ -319,6 +324,7 @@ async def load_task_facts(
     need_events: bool,
     timezone_name: str | None = None,
     now: datetime | None = None,
+    prefetched_open: list[Task] | None = None,
 ) -> TaskFacts:
     if not need_tasks and not need_events:
         return TaskFacts("not_needed", "")
@@ -331,17 +337,22 @@ async def load_task_facts(
 
     try:
         if need_tasks:
-            open_tasks = await _tasks_where(
-                db,
-                select(Task)
-                .where(
-                    Task.user_id == user_id,
-                    Task.is_deleted.is_(False),
-                    Task.status.in_(OPEN_STATUSES),
+            if prefetched_open is None:
+                open_tasks = await _tasks_where(
+                    db,
+                    select(Task)
+                    .where(
+                        Task.user_id == user_id,
+                        Task.is_deleted.is_(False),
+                        Task.status.in_(OPEN_STATUSES),
+                    )
+                    .order_by(Task.due_date.asc().nulls_last(), Task.created_at.desc())
+                    .limit(OPEN_LIMIT),
                 )
-                .order_by(Task.due_date.asc().nulls_last(), Task.created_at.desc())
-                .limit(OPEN_LIMIT),
-            )
+            else:
+                # Same rows the query above would return: identical filters
+                # and ordering, first OPEN_LIMIT of the prefetched list.
+                open_tasks = list(prefetched_open[:OPEN_LIMIT])
             overdue = [
                 task for task in open_tasks if _is_overdue(task, now, today_start)
             ][:OVERDUE_LIMIT]

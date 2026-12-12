@@ -14,6 +14,7 @@ from app.ai.tool_executor import (
     AUTO_EXECUTE_TOOLS,
     CONFIRMATION_REQUIRED_TOOLS,
     execute_tool,
+    find_tasks_by_name,
     validate_confirmation_tool,
 )
 from app.users.models import User
@@ -22,6 +23,8 @@ from app.users.models import User
 PENDING_ACTION_TTL = timedelta(minutes=10)
 ACTION_REFERENCE_PREFIX = "pa_"
 _ACTION_REFERENCE_PATTERN = re.compile(r"^pa_[0-9a-f]{64}$")
+SELECT_TASK_TOOL = "select_task"
+SELECTION_CANDIDATE_LIMIT = 5
 logger = logging.getLogger(__name__)
 
 
@@ -83,23 +86,25 @@ async def handle_tool_call(
         except ValueError as error:
             return {"status": "error", "reason": str(error)}
         if isinstance(validated, dict):
+            if validated.get("status") == "ambiguous":
+                return await _stage_selection(
+                    db,
+                    user,
+                    conversation_id,
+                    original_tool=tool_name,
+                    original_args=arguments if isinstance(arguments, dict) else {},
+                    request_message=request_message,
+                )
             return validated
         safe_arguments, summary = validated
-        pending = PendingAction(
-            user_id=user.id,
-            conversation_id=conversation_id,
-            tool_name=tool_name,
-            summary=summary,
-            arguments=safe_arguments,
-            status=PendingActionStatus.PENDING.value,
-            expires_at=datetime.now(timezone.utc) + PENDING_ACTION_TTL,
+        pending = await stage_pending_action(
+            db, user, conversation_id, tool_name, safe_arguments, summary
         )
-        db.add(pending)
-        await db.flush()
         return {
             "status": "awaiting_confirmation",
             "pending_action_id": str(pending.id),
             "summary": pending.summary,
+            "kind": tool_name,
         }
 
     try:
@@ -109,6 +114,119 @@ async def handle_tool_call(
     except ValueError as error:
         return {"status": "error", "reason": str(error)}
     return outcome
+
+
+async def stage_pending_action(
+    db: AsyncSession,
+    user: User,
+    conversation_id: uuid.UUID,
+    tool_name: str,
+    safe_arguments: dict,
+    summary: str,
+) -> PendingAction:
+    """Persist a pending proposal; the caller commits with its interaction."""
+    pending = PendingAction(
+        user_id=user.id,
+        conversation_id=conversation_id,
+        tool_name=tool_name,
+        summary=summary,
+        arguments=safe_arguments,
+        status=PendingActionStatus.PENDING.value,
+        expires_at=datetime.now(timezone.utc) + PENDING_ACTION_TTL,
+    )
+    db.add(pending)
+    await db.flush()
+    return pending
+
+
+async def expire_pending_action(db: AsyncSession, pending: PendingAction) -> None:
+    """Mark a proposal expired; the caller commits with its interaction."""
+    pending.status = PendingActionStatus.EXPIRED.value
+    pending.outcome = {"status": "expired"}
+    await db.flush()
+
+
+async def _stage_selection(
+    db: AsyncSession,
+    user: User,
+    conversation_id: uuid.UUID,
+    *,
+    original_tool: str,
+    original_args: dict,
+    request_message: str | None,
+) -> dict:
+    """Persist a task-number choice instead of silently picking a task.
+
+    Task IDs are re-resolved server-side here so the validator's public
+    candidate shape stays ID-free; the numbered message is built from the
+    same rows that are persisted, so prose and stored order always agree.
+    """
+    task_name = original_args.get("task_name")
+    matches = (
+        await find_tasks_by_name(db, user.id, task_name, open_only=True)
+        if isinstance(task_name, str) and task_name.strip()
+        else []
+    )
+    if len(matches) == 1:
+        try:
+            validated = await validate_confirmation_tool(
+                db,
+                user,
+                original_tool,
+                {**original_args, "task_id": str(matches[0].id)},
+                request_message=request_message,
+            )
+        except ValueError as error:
+            return {"status": "error", "reason": str(error)}
+        if isinstance(validated, dict):
+            return validated
+        safe_arguments, summary = validated
+        pending = await stage_pending_action(
+            db, user, conversation_id, original_tool, safe_arguments, summary
+        )
+        return {
+            "status": "awaiting_confirmation",
+            "pending_action_id": str(pending.id),
+            "summary": pending.summary,
+            "kind": original_tool,
+        }
+    if len(matches) < 2:
+        return {"status": "not_found"}
+    top = matches[:SELECTION_CANDIDATE_LIMIT]
+    display = [
+        {
+            "title": task.title,
+            "status": task.status.name.lower(),
+            "deadline": task.due_date.isoformat() if task.due_date else None,
+        }
+        for task in top
+    ]
+    pending = await stage_pending_action(
+        db,
+        user,
+        conversation_id,
+        SELECT_TASK_TOOL,
+        {
+            "candidates": [
+                {"task_id": str(task.id), "title": task.title} for task in top
+            ],
+            "original_tool": original_tool,
+            "original_args": {
+                key: value
+                for key, value in original_args.items()
+                if key not in ("task_name", "task_id")
+            },
+            "request_message": request_message,
+        },
+        summary="Which task did you mean? Reply with its number.",
+    )
+    return {
+        "status": "awaiting_selection",
+        "pending_action_id": str(pending.id),
+        "summary": pending.summary,
+        "candidates": display,
+        "kind": SELECT_TASK_TOOL,
+    }
 
 
 async def list_pending_actions(
@@ -146,6 +264,12 @@ async def list_pending_actions(
                 if action.status == PendingActionStatus.CONFIRMED.value and action.outcome
                 else action.status
             ),
+            "tool_name": action.tool_name,
+            "result_title": (
+                action.outcome.get("title")
+                if action.outcome and isinstance(action.outcome.get("title"), str)
+                else None
+            ),
         }
         for action in reversed(actions)
     ]
@@ -172,11 +296,19 @@ async def confirm_pending_action(
         return {"status": "error", "reason": "This action is no longer available"}
 
     if datetime.now(timezone.utc) >= pending.expires_at:
-        pending.status = PendingActionStatus.EXPIRED.value
-        pending.outcome = {"status": PendingActionStatus.EXPIRED.value}
+        await expire_pending_action(db, pending)
         if commit:
             await db.commit()
         return {"status": "expired", "reason": "This action expired; ask again."}
+
+    if pending.tool_name == SELECT_TASK_TOOL:
+        # A task choice has no single operation to execute; the user picks by
+        # replying with a number. Keep it pending so the choice stays open.
+        return {
+            "status": "error",
+            "reason": "Reply with the number of the task you mean.",
+            "retryable": True,
+        }
 
     try:
         outcome = await execute_tool(db, user, pending.tool_name, pending.arguments)

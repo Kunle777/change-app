@@ -28,7 +28,7 @@ export default function LoginScreen({ navigation }: Props) {
   const [googleLoading, setGoogleLoading] = useState(false);
 
   async function goNext() {
-    navigation.replace('MainTabs');;
+    navigation.replace('MainTabs');
   }
 
   async function handleLogin() {
@@ -69,7 +69,7 @@ export default function LoginScreen({ navigation }: Props) {
   return (
     <AuthScreen>
       <AuthLogo />
-      <Text style={{ color: colors.text, fontSize: 26, fontWeight: '800' }}>Welcome back 👋</Text>
+      <Text style={{ color: colors.text, fontSize: 26, fontWeight: '800' }}>Welcome back</Text>
       <Text style={{ color: colors.textMuted, marginTop: 6, marginBottom: 24 }}>
         Log in to continue your journey.
       </Text>
@@ -131,7 +131,12 @@ export default function LoginScreen({ navigation }: Props) {
 
       <View style={{ flexDirection: 'row', justifyContent: 'center', marginTop: 28 }}>
         <Text style={{ color: colors.textMuted }}>Don't have an account? </Text>
-        <TouchableOpacity onPress={() => navigation.navigate('Register')}>
+        <TouchableOpacity
+          onPress={() => navigation.navigate('Register')}
+          accessibilityRole="button"
+          accessibilityLabel="Sign up"
+          hitSlop={8}
+        >
           <Text style={{ color: colors.primary, fontWeight: '700' }}>Sign up</Text>
         </TouchableOpacity>
       </View>
