@@ -282,6 +282,9 @@ export default function CreateTaskScreen({ route, navigation }: any) {
           style={{ minHeight: 70, textAlignVertical: 'top' }}
         />
       </View>
+      <View style={{ alignSelf: 'flex-start', marginTop: -8, marginBottom: 16 }}>
+        <VoiceCaptureButton onTranscript={setDescription} />
+      </View>
 
       {/* Priority Selector */}
       <Text style={{ fontSize: 12, color: colors.textMuted, marginBottom: 6 }}>Priority</Text>

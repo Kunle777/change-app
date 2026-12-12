@@ -1,4 +1,5 @@
 import logging
+import os
 import re
 import time
 import uuid
@@ -27,9 +28,24 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("change_backend")
 app = FastAPI()
 
+# Native mobile clients are unaffected by CORS. Browser callers are limited to
+# local Expo web development plus any production web origins supplied via
+# CORS_EXTRA_ORIGINS (comma-separated). Never use "*" here: it silently drops
+# credentials and over-permits browser access.
+CORS_EXTRA_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CORS_EXTRA_ORIGINS", "").split(",")
+    if origin.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://localhost:8081",
+        "http://127.0.0.1:8081",
+        "http://localhost:19006",
+        "http://127.0.0.1:19006",
+        *CORS_EXTRA_ORIGINS,
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -120,7 +136,13 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 
 
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
 @app.get("/health/db")
-async def health_db(db: AsyncSession = Depends(get_db)):
+@limiter.limit("30/minute")
+async def health_db(request: Request, db: AsyncSession = Depends(get_db)):
     await db.execute(select(1))
     return {"database": "ok"}

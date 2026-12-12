@@ -1,15 +1,21 @@
 import axios from 'axios';
 import { getAuthHeader, supabase } from './supabase';
+import { resolveApiBaseUrl } from '../utils/apiEnv';
 
-const baseURL = process.env.EXPO_PUBLIC_API_URL?.trim() ?? '';
+const resolvedApi = resolveApiBaseUrl(
+  process.env.EXPO_PUBLIC_API_URL,
+  process.env.EXPO_PUBLIC_APP_ENV,
+);
+const baseURL = resolvedApi.ok ? resolvedApi.baseURL : '';
 
-if (!baseURL && __DEV__) {
-  console.warn(
-    'EXPO_PUBLIC_API_URL is not set. Add it to frontend/.env so the app can reach your API.',
-  );
+if (!resolvedApi.ok && __DEV__) {
+  console.warn(resolvedApi.message);
 }
 
 export const API_BASE_URL = baseURL;
+
+/** Non-null configuration error message when the API URL is unusable. */
+export const API_CONFIG_ERROR = resolvedApi.ok ? null : resolvedApi.message;
 
 /**
  * fetch with a hard timeout. Plain fetch hangs indefinitely on a stalled
@@ -20,6 +26,11 @@ export async function fetchWithTimeout(
   init: RequestInit = {},
   timeoutMs = 60000,
 ): Promise<Response> {
+  if (!baseURL) {
+    throw new Error(
+      API_CONFIG_ERROR ?? 'API request blocked: set EXPO_PUBLIC_API_URL in frontend/.env.',
+    );
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -44,7 +55,9 @@ export const api = axios.create({
 
 api.interceptors.request.use((config) => {
   if (!baseURL) {
-    throw new Error('API request blocked: set EXPO_PUBLIC_API_URL in frontend/.env.');
+    throw new Error(
+      API_CONFIG_ERROR ?? 'API request blocked: set EXPO_PUBLIC_API_URL in frontend/.env.',
+    );
   }
   return config;
 });

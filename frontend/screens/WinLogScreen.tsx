@@ -14,6 +14,7 @@ import { getWins, createWin } from '../services/wins';
 import { useColors } from '../theme/colors';
 import Button from '../components/ui/Button';
 import EmptyState from '../components/ui/EmptyState';
+import VoiceCaptureButton from '../components/VoiceCaptureButton';
 
 type Win = {
   id: string;
@@ -164,6 +165,9 @@ export default function WinLogScreen({ navigation }: any) {
                   textAlignVertical: 'top',
                 }}
               />
+              <View style={{ alignSelf: 'flex-start', marginTop: 10 }}>
+                <VoiceCaptureButton onTranscript={setNewWin} />
+              </View>
               <TouchableOpacity
                 onPress={handleAddWin}
                 disabled={submitting || !newWin.trim()}

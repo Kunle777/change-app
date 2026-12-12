@@ -126,16 +126,41 @@ _MOOD_CUE = re.compile(
     r"motivat\w*|burn(ed|t)? ?out)\b",
     re.I,
 )
+_ACTION_VERBS = (
+    r"add|create|make|set up|schedule|remind|reschedule|move|push|change|update|"
+    r"cancel|delete|remove|rename|bump"
+)
 _ACTION_CUE = re.compile(
     r"(^|\b(please|can you|could you|would you|i want you to|i need you to)\s+)"
-    r"(add|create|make|set up|schedule|remind|reschedule|move|push|change|update|"
-    r"cancel|delete|remove|rename|bump)\b|\bremind me\b|\badd (a |an |this |it )?"
+    rf"({_ACTION_VERBS})\b"
+    # "I want/need to <verb>", "we need to <verb>", "I'd like to <verb>",
+    # "let's <verb>": the most common natural shapings of the same asks.
+    rf"|\b(?:i|we)?\s*(?:want|need) to ({_ACTION_VERBS})\b"
+    rf"|\bi'?d like to ({_ACTION_VERBS})\b"
+    rf"|\blet'?s ({_ACTION_VERBS})\b"
+    r"|\bremind me\b|\badd (a |an |this |it )?"
     r"(task|reminder|to my)\b"
     r"|\bput (it|this|that)\b.{0,20}\b(list|tasks?)\b"
     r"|\bdon'?t let me forget\b|\bnote (this|that) down\b|\bwrite (this|that) down\b"
     # Priority changes name no action verb ("Set X to high priority") but are
     # task updates all the same; without this the tool policy never sees them.
     r"|\b(set|change|mark) .{0,30}\bpriority\b",
+    re.I,
+)
+_WANT_NEED_FRAMING = re.compile(r"\bi (?:want|need) to\b", re.I)
+# Nouns and date/time cues that turn "I want/need to <do something>" into a
+# scheduling request ("I need to read on C Sharp for December 13 at 4 PM").
+# Without a frame it stays coaching ("I want to be more consistent").
+_SCHEDULING_FRAME = re.compile(
+    r"\b(task|tasks|reminder|deadline|due|schedule[sd]?|calendar|"
+    r"today|tomorrow|tonight|morning|afternoon|evening|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+    r"next week|this week|"
+    r"january|february|march|april|may|june|july|august|september|october|"
+    r"november|december)\b"
+    r"|\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b"
+    r"|\b(?:at|by)\s+\d{1,2}(?::\d{2})?\b"
+    r"|\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b|\b\d{4}-\d{2}-\d{2}\b",
     re.I,
 )
 _STOP_WORDS = frozenset(
@@ -162,8 +187,18 @@ _ACTION_CONFIRMATION = re.compile(
 
 
 def is_action_request(message: str) -> bool:
-    """Deterministic check that the CURRENT user message asks for a task change."""
-    return bool(_ACTION_CUE.search(message or ""))
+    """Deterministic check that the CURRENT user message asks for a task change.
+
+    Recall-oriented on purpose: a missed request withholds tools and the
+    model improvises a text channel, while an over-trigger only offers tools
+    the model may ignore (and untrusted-context turns always confirm).
+    """
+    text = message or ""
+    if _ACTION_CUE.search(text):
+        return True
+    return bool(
+        _WANT_NEED_FRAMING.search(text) and _SCHEDULING_FRAME.search(text)
+    )
 
 
 def _words(text: str) -> set[str]:

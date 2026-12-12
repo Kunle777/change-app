@@ -1,9 +1,12 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, ActivityIndicator, Alert, TextInput } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { Task } from '../types/task';
 import RescheduleSheet from '../components/tasks/RescheduleSheet';
+import VoiceCaptureButton from '../components/VoiceCaptureButton';
+import { getSelectedTtsProvider, getTtsController, selectTtsProvider } from '../services/voice';
 import { getTaskById, breakdownTask, stopTaskSeries, editTaskSeries, createTask, type SeriesEditScope } from '../services/tasks';
 import { completeTask, notNowTask, rescheduleTask } from '../services/tasks';
 import { useColors } from '../theme/colors';
@@ -12,6 +15,8 @@ import { isTaskOverdue } from '../utils/taskDates';
 import Button from '../components/ui/Button';
 
 type BreakdownStep = { title: string };
+
+const BREAKDOWN_SPEECH_ID = 'task-breakdown';
 
 function priorityTint(priority: string, colors: ThemeColors): string {
   if (priority === 'high') return colors.danger;
@@ -34,6 +39,58 @@ export default function TaskDetailScreen({ route, navigation }: any) {
   const [editingSeries, setEditingSeries] = useState(false);
   const [seriesTitle, setSeriesTitle] = useState('');
   const [seriesEditLoading, setSeriesEditLoading] = useState(false);
+  const [breakdownSpeaking, setBreakdownSpeaking] = useState(false);
+
+  useEffect(() => {
+    const controller = getTtsController();
+    const offChange = controller.onChange((snapshot) => {
+      setBreakdownSpeaking(
+        snapshot.activeId === BREAKDOWN_SPEECH_ID
+        && (snapshot.status === 'loading' || snapshot.status === 'speaking'),
+      );
+    });
+    const offFailure = controller.onFailure((message, activeId) => {
+      if (activeId !== BREAKDOWN_SPEECH_ID) return;
+      void getSelectedTtsProvider().then((provider) => {
+        if (provider !== 'gemini') return;
+        Alert.alert(
+          'Gemini TTS is unavailable',
+          message || 'Switch to Device Voice to try reading these steps again.',
+          [
+            { text: 'Keep Gemini', style: 'cancel' },
+            {
+              text: 'Switch to Device Voice',
+              onPress: () => void selectTtsProvider('device').catch(() => {
+                Alert.alert('Could not switch providers', 'Your selected voice provider is unchanged. Please try again.');
+              }),
+            },
+          ],
+        );
+      });
+    });
+    return () => {
+      offChange();
+      offFailure();
+    };
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => () => {
+      const speech = getTtsController();
+      if (speech.getSnapshot().activeId === BREAKDOWN_SPEECH_ID) void speech.stop();
+    }, []),
+  );
+
+  function toggleBreakdownSpeech() {
+    const speech = getTtsController();
+    if (breakdownSpeaking) {
+      void speech.stop();
+      return;
+    }
+    if (!steps?.length) return;
+    const text = steps.map((step, index) => `Step ${index + 1}: ${step.title}`).join('. ');
+    void speech.speakMessage(BREAKDOWN_SPEECH_ID, text);
+  }
 
   useEffect(() => {
     loadTask();
@@ -98,6 +155,8 @@ export default function TaskDetailScreen({ route, navigation }: any) {
   }
 
   async function handleBreakdown() {
+    const speech = getTtsController();
+    if (speech.getSnapshot().activeId === BREAKDOWN_SPEECH_ID) void speech.stop();
     setBreakdownLoading(true);
     try {
       const result = await breakdownTask(taskId);
@@ -336,6 +395,16 @@ export default function TaskDetailScreen({ route, navigation }: any) {
               >
                 <Text style={{ color: colors.primary }}>Add first step</Text>
               </TouchableOpacity>
+              <TouchableOpacity
+                onPress={toggleBreakdownSpeech}
+                accessibilityRole="button"
+                accessibilityLabel={breakdownSpeaking ? 'Stop reading steps' : 'Read steps aloud'}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
+                <Text style={{ color: colors.primary }}>
+                  {breakdownSpeaking ? 'Stop' : 'Listen'}
+                </Text>
+              </TouchableOpacity>
             </View>
           </View>
         )}
@@ -440,6 +509,9 @@ export default function TaskDetailScreen({ route, navigation }: any) {
                   placeholderTextColor={colors.textMuted}
                   style={{ color: colors.text, borderColor: colors.border, borderWidth: 1, borderRadius: 8, padding: 10, marginBottom: 8 }}
                 />
+                <View style={{ alignSelf: 'flex-start', marginBottom: 8 }}>
+                  <VoiceCaptureButton onTranscript={setSeriesTitle} />
+                </View>
                 <Text style={{ color: colors.textMuted, fontSize: 12, marginBottom: 8 }}>Apply this change to:</Text>
                 {([
                   ['occurrence', 'Only this occurrence'],

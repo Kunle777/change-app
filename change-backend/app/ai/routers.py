@@ -12,6 +12,8 @@ from app.ai.schemas import (
     ChatResponse,
     ConversationDetail,
     ConversationSummary,
+    GeminiTtsRequest,
+    GeminiTtsResponse,
     PendingActionSummary,
 )
 from app.ai import service
@@ -30,6 +32,40 @@ router = APIRouter(
     tags=["AI"],
 )
 logger = logging.getLogger(__name__)
+
+
+@router.post("/tts", response_model=GeminiTtsResponse)
+@limiter.limit("10/minute")
+async def generate_tts_route(
+    payload: GeminiTtsRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    access = await ai_processing_allowed(db, current_user.id, user=current_user)
+    if not access.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="AI processing is off. Turn it on in Security & Privacy to use Gemini TTS.",
+        )
+    try:
+        audio = await gemini.generate_tts_audio(payload.text, payload.language_mode)
+    except gemini.GeminiTtsError as error:
+        logger.warning(
+            "Gemini TTS failed status=%s request_id=%s",
+            error.status_code,
+            request.state.request_id,
+        )
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+    logger.info(
+        "Gemini TTS generated model=%s voice=%s duration_ms=%s request_id=%s",
+        audio["model"],
+        audio["voice"],
+        audio["duration_ms"],
+        request.state.request_id,
+    )
+    return audio
+
 
 @router.post("/chat", response_model=ChatResponse)
 @limiter.limit("30/minute")

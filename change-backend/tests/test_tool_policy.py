@@ -145,6 +145,29 @@ class NoToolsHonestyTests(unittest.TestCase):
         for message in ("put it on my list for Friday", "don't let me forget the rent", "note that down"):
             self.assertTrue(is_action_request(message), message)
 
+    def test_want_and_need_phrasings_are_recognised(self):
+        from app.ai.intent_router import is_action_request
+
+        for message in (
+            "I want to move my dentist task to Friday",
+            "I need to reschedule the gym session",
+            "I want to read on C Sharp tomorrow at 4 PM",
+            "I need to read on C Sharp for December 13, 2026 at 4 PM",
+            "We need to cancel the gym task",
+            "I'd like to add a task for tomorrow",
+            "Lets move the portfolio review to Friday",
+            "Let's add a reminder to call mum",
+        ):
+            self.assertTrue(is_action_request(message), message)
+        for message in (
+            "I want to be more consistent",
+            "I need to understand my patterns",
+            "I want to feel less stressed",
+            "I need more time",
+            "I moved house last year",
+        ):
+            self.assertFalse(is_action_request(message), message)
+
     def test_note_forbids_claiming_a_task_change(self):
         from app.ai.service import sanitize_assistant_response
 
@@ -233,3 +256,68 @@ class NoToolsHonestyTests(unittest.TestCase):
 
         text = "I walked this morning and feel better about the day."
         self.assertEqual(_safe_model_response(text, action_requested=False), text)
+
+    def test_bare_and_fenced_payloads_are_replaced(self):
+        from app.ai.service import _safe_model_response
+
+        payload = '{"title": "read on C Sharp", "due_date": "2026-12-13T16:00:00"}'
+        for text in (
+            payload,
+            "Proposed task:\n```json\n" + payload + "\n```",
+            "```\n" + payload + "\n```",
+        ):
+            for action_requested in (True, False):
+                response = _safe_model_response(text, action_requested=action_requested)
+                self.assertNotIn("read on C Sharp", response)
+                self.assertNotIn("{", response)
+
+    def test_text_form_calls_and_payload_prose_are_replaced(self):
+        from app.ai.service import _safe_model_response
+
+        for text in (
+            'I will call update_task({"task_name": "Finish website", "due_date": "2026-12-13"}) for you.',
+            "update_task payload: title=Finish website, due_date=2026-12-13. Confirm?",
+            "Calling create_task now.",
+        ):
+            for action_requested in (True, False):
+                response = _safe_model_response(text, action_requested=action_requested)
+                self.assertNotIn("update_task", response)
+                self.assertNotIn("create_task", response)
+
+    def test_malformed_payload_json_is_replaced(self):
+        from app.ai.service import _safe_model_response
+
+        for text in (
+            '```json\n{"task_name": "Finish website",\n```',
+            '{"task_name": "Finish website", "due_date": ',
+        ):
+            response = _safe_model_response(text, action_requested=True)
+            self.assertIn("haven't changed anything yet", response)
+
+    def test_extract_text_action_shapes(self):
+        from app.ai.service import _extract_text_action
+
+        bare = '{"title": "read on C Sharp", "due_date": "2026-12-13T16:00:00"}'
+        self.assertEqual(
+            _extract_text_action(bare),
+            ("create_task", {"title": "read on C Sharp", "due_date": "2026-12-13T16:00:00"}),
+        )
+        self.assertEqual(
+            _extract_text_action("Here:\n```json\n" + bare + "\n```"),
+            ("create_task", {"title": "read on C Sharp", "due_date": "2026-12-13T16:00:00"}),
+        )
+        named = (
+            '{"name": "update_task", "arguments": '
+            '{"task_name": "Finish website", "due_date": "2026-12-13"}}'
+        )
+        self.assertEqual(
+            _extract_text_action("I will call update_task(" + named + ") for you."),
+            ("update_task", {"task_name": "Finish website", "due_date": "2026-12-13"}),
+        )
+        # Multiple, ambiguous, listing, malformed, and foreign shapes: no recovery.
+        self.assertIsNone(_extract_text_action(bare + "\n" + bare))
+        self.assertIsNone(_extract_text_action('[{"title": "Buy milk"}]'))
+        self.assertIsNone(_extract_text_action('```json\n{"task_name": "X",\n```'))
+        self.assertIsNone(_extract_text_action('{"foo": 1}'))
+        self.assertIsNone(_extract_text_action("No braces here."))
+        self.assertIsNone(_extract_text_action(""))

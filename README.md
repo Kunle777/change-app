@@ -83,6 +83,7 @@ A further, explicit design principle carried through the entire build: **calm ov
 | Icon/vector assets | `react-native-svg` |
 | Calendar UI | `react-native-calendars` |
 | Voice input | `expo-speech-recognition` |
+| Voice output | Provider-independent TTS service: Expo Speech or server-side Gemini TTS (`expo-audio` playback) |
 
 ### 4.2 Backend Domain Structure
 
@@ -94,6 +95,7 @@ The backend follows a domain-based folder structure (`app/users/`, `app/tasks/`,
 - Row Level Security is enabled on Supabase as defense-in-depth, verified directly against the live project.
 - Every data-owning query is filtered by `user_id`, not merely by record ID — UUID unguessability is treated as an implementation detail, never as authorization.
 - The Gemini API key is server-side only and never shipped in the client application.
+- Gemini TTS uses the existing explicit AI-processing consent gate; its sample action sends only fixed synthetic text.
 - The AI layer cannot access financial account data or execute financial operations.
 - AI-invoked actions (once function-calling ships in a later phase) will always be executed by FastAPI after independent ownership and authorization checks — the model itself is never granted direct database access.
 
@@ -191,7 +193,7 @@ A theme mechanism (System/Light/Dark, persisted locally) exists and is applied t
 | 5b | Full visual polish pass across all remaining screens | Deferred, unscheduled, non-blocking |
 | 6 | Behavioral event logging (`task_events`), recurring-task-series redesign, activity streak — foundational RAG groundwork | **In progress** — implemented, pending live-database verification |
 | 6 (cont.) | Conversational memory, deeper RAG retrieval, AI-driven task actions | Not yet started |
-| 7 | Vector RAG (pgvector/embeddings), text-to-speech, voice conversation | Not started |
+| 7 | Vector RAG (pgvector/embeddings), text-to-speech, voice conversation | TTS provider comparison implemented (Device Voice + Gemini); not yet verified on-device. Vector RAG remains not started. |
 | 8 | Self-updating AI personality profile, premium tier, customer support, admin tooling, publish preparation | Not started |
 
 ---
@@ -201,6 +203,7 @@ A theme mechanism (System/Light/Dark, persisted locally) exists and is applied t
 Consistent with a standing practice on this project of verifying claims against the real system rather than trusting documentation, the current state as of this revision is:
 
 - Phases 1 through 5a: **confirmed working on-device.**
+- TTS provider comparison: **implemented and unit-tested; not yet tested on the Redmi.** `expo-audio` requires a new native Android build before device playback can be verified.
 - Phase 6 Day 1 (behavioral event logging, the recurring-task-series redesign, the activity-streak system): **implemented and unit-tested against a mocked database session, but not yet verified against a live PostgreSQL instance.** No environment configuration currently exists to run the relevant migrations or confirm real data is written correctly. This is the single most important outstanding item before any further Phase 6 work is trusted as a foundation.
 - Several real bugs were caught specifically by comparing designed architecture against actual running code rather than assuming a prior description was still accurate — including a Brain Dump conversion flow that had silently reverted to an earlier single-task, auto-creating design, and a live-database schema audit that surfaced multiple pieces of dead or superseded schema.
 

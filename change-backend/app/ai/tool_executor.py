@@ -53,6 +53,31 @@ def _parse_due_date(raw: object, user: User) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def _parse_reminder_time(
+    raw: object, user: User, due_date: datetime | None = None
+) -> datetime | None:
+    """Parse a notification trigger. A reminder needs a real time (a bare
+    date is meaningless for alerting) and must not fire after the deadline."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("reminder_time must be an ISO 8601 date-time")
+    value = raw.strip()
+    if len(value) == 10:
+        raise ValueError("reminder_time needs a specific time, not just a date")
+    zone = _user_timezone(user)
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=zone)
+    except ValueError as error:
+        raise ValueError("reminder_time must be a valid ISO 8601 date-time") from error
+    result = parsed.astimezone(timezone.utc)
+    if due_date is not None and result > due_date:
+        raise ValueError("reminder_time cannot be after the deadline")
+    return result
+
+
 async def _resolve_task(
     db: AsyncSession,
     user: User,
@@ -205,12 +230,16 @@ async def validate_confirmation_tool(
 ) -> tuple[dict, str] | dict:
     """Validate a proposed action and recheck task ownership before staging confirmation."""
     if tool_name == "update_task":
-        allowed = {"task_id", "task_name", "due_date", "priority"}
+        allowed = {"task_id", "task_name", "due_date", "priority", "reminder_time"}
         if is_pending:
             allowed.update({"_expected_state", "due_date_is_all_day"})
         _check_argument_keys(arguments, allowed)
-        if "due_date" not in arguments and "priority" not in arguments:
-            raise ValueError("update_task requires a due_date or priority")
+        if (
+            "due_date" not in arguments
+            and "priority" not in arguments
+            and "reminder_time" not in arguments
+        ):
+            raise ValueError("update_task requires a due_date, priority, or reminder_time")
         _validate_requested_date(arguments.get("due_date"), request_message)
         task, resolution = await _resolve_task(
             db, user, arguments, open_only=True, for_update=is_pending
@@ -225,6 +254,9 @@ async def validate_confirmation_tool(
                 "due_date": _due_date_snapshot(task.due_date),
                 "due_date_is_all_day": getattr(task, "due_date_is_all_day", None),
                 "priority": task.priority.name.lower(),
+                "reminder_time": _due_date_snapshot(
+                    getattr(task, "reminder_time", None)
+                ),
                 "status": task.status.name.lower(),
                 "title": task.title,
             }
@@ -236,6 +268,7 @@ async def validate_confirmation_tool(
 
         normalized = {"task_id": str(task.id)}
         summary_parts = []
+        parsed_due_date: datetime | None = None
         if "due_date" in arguments:
             _validate_requested_clock(
                 arguments["due_date"], user, request_message
@@ -243,6 +276,7 @@ async def validate_confirmation_tool(
             due_date = _parse_due_date(arguments["due_date"], user)
             if due_date is None:
                 raise ValueError("due_date cannot be empty")
+            parsed_due_date = due_date
             normalized["due_date"] = due_date.isoformat()
             if is_pending:
                 all_day = arguments.get("due_date_is_all_day")
@@ -263,11 +297,25 @@ async def validate_confirmation_tool(
                 raise ValueError("priority cannot be empty")
             normalized["priority"] = priority.name
             summary_parts.append(f"set its priority to {priority.name}")
+        if "reminder_time" in arguments:
+            bound = parsed_due_date
+            if bound is None and task.due_date is not None:
+                bound = task.due_date
+                if bound.tzinfo is None:
+                    bound = bound.replace(tzinfo=timezone.utc)
+            reminder = _parse_reminder_time(arguments["reminder_time"], user, bound)
+            if reminder is None:
+                raise ValueError("reminder_time cannot be empty")
+            normalized["reminder_time"] = reminder.isoformat()
+            summary_parts.append(f"set a reminder for {arguments['reminder_time']}")
         if not is_pending:
             normalized["_expected_state"] = {
                 "due_date": _due_date_snapshot(task.due_date),
                 "due_date_is_all_day": getattr(task, "due_date_is_all_day", None),
                 "priority": task.priority.name.lower(),
+                "reminder_time": _due_date_snapshot(
+                    getattr(task, "reminder_time", None)
+                ),
                 "status": task.status.name.lower(),
                 "title": task.title,
             }
@@ -307,7 +355,8 @@ async def validate_confirmation_tool(
     if tool_name == "create_task":
         # Only reached when creation is forced through confirmation (untrusted context turn).
         _check_argument_keys(
-            arguments, {"title", "due_date", "due_date_is_all_day", "priority"}
+            arguments,
+            {"title", "due_date", "due_date_is_all_day", "priority", "reminder_time"},
         )
         title = arguments.get("title")
         if not isinstance(title, str) or not title.strip() or len(title.strip()) > 300:
@@ -325,6 +374,12 @@ async def validate_confirmation_tool(
                 len(str(arguments.get("due_date", "")).strip()) == 10
             )
             summary += f" due {arguments['due_date']}"
+        reminder = _parse_reminder_time(
+            arguments.get("reminder_time"), user, due_date
+        )
+        if reminder is not None:
+            normalized["reminder_time"] = reminder.isoformat()
+            summary += f" with a reminder at {arguments['reminder_time']}"
         priority = _parse_priority(arguments.get("priority"), default="medium")
         normalized["priority"] = priority.name
         return normalized, summary + "?"
@@ -343,7 +398,8 @@ async def execute_tool(
     """Apply a tool mutation without committing; the caller owns the transaction."""
     if tool_name == "create_task":
         _check_argument_keys(
-            arguments, {"title", "due_date", "due_date_is_all_day", "priority"}
+            arguments,
+            {"title", "due_date", "due_date_is_all_day", "priority", "reminder_time"},
         )
         title = arguments.get("title")
         if not isinstance(title, str) or not title.strip() or len(title.strip()) > 300:
@@ -351,22 +407,42 @@ async def execute_tool(
         _validate_requested_clock(arguments.get("due_date"), user, request_message)
         _validate_requested_date(arguments.get("due_date"), request_message)
         due_date = _parse_due_date(arguments.get("due_date"), user)
+        reminder = _parse_reminder_time(
+            arguments.get("reminder_time"), user, due_date
+        )
         priority = _parse_priority(arguments.get("priority"), default="medium")
+        stored_all_day = arguments.get("due_date_is_all_day")
         task = await task_service.create_task(
             db,
             TaskCreate(
                 title=title.strip(),
                 due_date=due_date,
                 due_date_is_all_day=(
-                    isinstance(arguments.get("due_date"), str)
-                    and len(arguments["due_date"].strip()) == 10
+                    stored_all_day
+                    if isinstance(stored_all_day, bool)
+                    else (
+                        isinstance(arguments.get("due_date"), str)
+                        and len(arguments["due_date"].strip()) == 10
+                    )
                 ),
+                reminder_time=reminder,
                 priority=priority,
             ),
             user_id=user.id,
             commit=False,
         )
-        return {"status": "created", "task_id": str(task.id), "title": task.title}
+        created_reminder = getattr(task, "reminder_time", None)
+        return {
+            "status": "created",
+            "task_id": str(task.id),
+            "title": task.title,
+            "reminder_time": (
+                created_reminder.isoformat() if created_reminder else None
+            ),
+            "priority_reminder": bool(
+                getattr(task, "priority_reminder", False)
+            ),
+        }
 
     if tool_name == "update_task":
         normalized = await validate_confirmation_tool(
@@ -413,7 +489,26 @@ async def execute_tool(
             and updated.priority.name.lower() != safe_arguments["priority"].lower()
         ):
             return {"status": "error", "reason": "The updated priority could not be verified"}
-        return {"status": "updated", "task_id": str(updated.id), "title": updated.title}
+        if (
+            "reminder_time" in safe_arguments
+            and _due_date_snapshot(updated.reminder_time)
+            != _due_date_snapshot(
+                datetime.fromisoformat(safe_arguments["reminder_time"])
+            )
+        ):
+            return {"status": "error", "reason": "The updated reminder could not be verified"}
+        updated_reminder = getattr(updated, "reminder_time", None)
+        return {
+            "status": "updated",
+            "task_id": str(updated.id),
+            "title": updated.title,
+            "reminder_time": (
+                updated_reminder.isoformat() if updated_reminder else None
+            ),
+            "priority_reminder": bool(
+                getattr(updated, "priority_reminder", False)
+            ),
+        }
 
     if tool_name == "delete_task":
         normalized = await validate_confirmation_tool(

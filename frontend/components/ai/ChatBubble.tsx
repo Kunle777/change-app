@@ -1,24 +1,31 @@
-import { Text, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, Text, TouchableOpacity, View } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import ElvynMascot from '../ElvynMascot';
 import FormattedText from './FormattedText';
 import MemorySources from './MemorySources';
 import PendingActionCard from './PendingActionCard';
 import type { ChatMessage } from './chatTypes';
 import { cardSummaryFallback } from '../../utils/chatMessages';
+import { sanitizeChatText } from '../../utils/chatSafety';
 import { useColors } from '../../theme/colors';
 
 type Props = {
   message: ChatMessage;
   showAvatar: boolean;
   busy: boolean;
+  speechState: 'idle' | 'loading' | 'speaking';
   onConfirm: (message: ChatMessage) => void;
   onReject: (message: ChatMessage) => void;
   onRetry: (message: ChatMessage) => void;
+  onSpeechToggle: (message: ChatMessage) => void;
 };
 
-export default function ChatBubble({ message, showAvatar, busy, onConfirm, onReject, onRetry }: Props) {
+export default function ChatBubble({ message, showAvatar, busy, speechState, onConfirm, onReject, onRetry, onSpeechToggle }: Props) {
   const colors = useColors();
   const isUser = message.role === 'user';
+  // P0-B last line of defense: tool-shaped assistant text never renders,
+  // live or restored. User messages echo verbatim.
+  const displayText = isUser ? message.text : sanitizeChatText(message.text);
 
   if (isUser) {
     return (
@@ -58,7 +65,7 @@ export default function ChatBubble({ message, showAvatar, busy, onConfirm, onRej
             paddingVertical: 11,
           }}
         >
-          <FormattedText text={message.text} color={colors.text} bulletColor={colors.primary} />
+          <FormattedText text={displayText} color={colors.text} bulletColor={colors.primary} />
           <MemorySources sources={message.sources} />
           {message.pendingActionId ? (
             <PendingActionCard
@@ -90,7 +97,36 @@ export default function ChatBubble({ message, showAvatar, busy, onConfirm, onRej
             </TouchableOpacity>
           ) : null}
         </View>
-        <Text style={{ color: colors.textMuted, fontSize: 11, marginTop: 3 }}>{message.timestamp}</Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 3 }}>
+          <Text style={{ color: colors.textMuted, fontSize: 11 }}>{message.timestamp}</Text>
+          {!message.failed && displayText.trim() ? (
+            <TouchableOpacity
+              onPress={() => onSpeechToggle({ ...message, text: displayText })}
+              accessibilityRole="button"
+              accessibilityLabel={speechState === 'idle' ? 'Read aloud' : 'Stop reading aloud'}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              style={{
+                marginLeft: 8,
+                width: 28,
+                height: 28,
+                borderRadius: 14,
+                alignItems: 'center',
+                justifyContent: 'center',
+                backgroundColor: colors.primarySoft,
+              }}
+            >
+              {speechState === 'loading' ? (
+                <ActivityIndicator size="small" color={colors.primary} />
+              ) : (
+                <Ionicons
+                  name={speechState === 'speaking' ? 'stop' : 'volume-high-outline'}
+                  size={15}
+                  color={colors.primary}
+                />
+              )}
+            </TouchableOpacity>
+          ) : null}
+        </View>
       </View>
     </View>
   );

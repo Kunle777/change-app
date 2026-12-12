@@ -1,12 +1,212 @@
 import os
 import re
+import logging
 from google import genai
 import json
+import base64
+import io
+import wave
+import httpx
 from google.genai import types # type: ignore
 from app.ai.errors import InvalidModelResponse
 
 
 _client: genai.Client | None = None
+logger = logging.getLogger(__name__)
+GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts"
+GEMINI_TTS_VOICE = "Kore"
+GEMINI_TTS_TIMEOUT_SECONDS = 35.0
+
+
+class GeminiTtsError(Exception):
+    def __init__(self, message: str, status_code: int):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _redacted_tts_error_body(response: httpx.Response, api_key: str, text: str) -> str:
+    try:
+        body = response.json()
+    except ValueError:
+        return json.dumps({
+            "body": "<redacted non-JSON response>",
+            "content_length": len(response.content),
+        })
+
+    if not isinstance(body, dict) or not isinstance(body.get("error"), dict):
+        keys = sorted(body.keys()) if isinstance(body, dict) else []
+        return json.dumps({
+            "body": "<redacted response>",
+            "top_level_keys": keys[:20],
+        })
+
+    error = body["error"]
+    safe_error: dict[str, object] = {}
+    for field in ("code", "status"):
+        value = error.get(field)
+        if isinstance(value, (str, int)):
+            safe_error[field] = value
+    message = error.get("message")
+    if isinstance(message, str):
+        if api_key:
+            message = message.replace(api_key, "[REDACTED_API_KEY]")
+        if text:
+            message = message.replace(text, "[REDACTED_INPUT]")
+        message = re.sub(
+            r"(?i)\bAIza[0-9A-Za-z_-]{20,}\b",
+            "[REDACTED_API_KEY]",
+            message,
+        )
+        message = re.sub(
+            r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*",
+            "Bearer [REDACTED]",
+            message,
+        )
+        safe_error["message"] = message[:500]
+    return json.dumps({"error": safe_error}, ensure_ascii=True)
+
+
+async def generate_tts_audio(text: str, language_mode: str) -> dict:
+    """Generate WAV audio through Google's v1beta Interactions API."""
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise GeminiTtsError("Gemini TTS is not configured on the server.", 503)
+
+    style = {
+        "english": "Speak clearly and warmly in English.",
+        "pidgin": "Preserve Nigerian Pidgin phrasing when it appears in the text.",
+        "follow-me": "Match the language and dialect used in the text.",
+    }[language_mode]
+    request_body = {
+        "model": GEMINI_TTS_MODEL,
+        "input": [{
+            "type": "user_input",
+            "content": [{
+                "type": "text",
+                "text": text,
+                "annotations": [{"type": "speech_metadata", "style": style}],
+            }],
+        }],
+        "response_format": {"type": "audio"},
+        "generation_config": {"speech_config": [{"voice": GEMINI_TTS_VOICE}]},
+    }
+    logger.info(
+        "Gemini TTS upstream request model=%s voice=%s response_format=audio",
+        GEMINI_TTS_MODEL,
+        GEMINI_TTS_VOICE,
+    )
+
+    try:
+        async with httpx.AsyncClient(timeout=GEMINI_TTS_TIMEOUT_SECONDS) as client:
+            response = await client.post(
+                "https://generativelanguage.googleapis.com/v1beta/interactions",
+                headers={"x-goog-api-key": api_key},
+                json=request_body,
+            )
+    except httpx.TimeoutException as error:
+        logger.warning("Gemini TTS upstream timeout model=%s", GEMINI_TTS_MODEL)
+        raise GeminiTtsError("Gemini TTS timed out. Try Device Voice instead.", 504) from error
+    except httpx.RequestError as error:
+        logger.warning(
+            "Gemini TTS upstream network error type=%s",
+            type(error).__name__,
+        )
+        raise GeminiTtsError("Gemini TTS could not reach its audio service.", 502) from error
+
+    if response.is_error:
+        logger.warning(
+            "Gemini TTS upstream failure status=%s error_body_redacted=%s",
+            response.status_code,
+            _redacted_tts_error_body(response, api_key, text),
+        )
+        raise GeminiTtsError("Gemini TTS could not generate audio.", 502)
+
+    try:
+        response_body = response.json()
+        if not isinstance(response_body, dict):
+            raise TypeError("Gemini TTS response is not an object")
+        audio_base64 = next(
+            content["data"]
+            for step in reversed(response_body["steps"])
+            if step.get("type") == "model_output"
+            for content in reversed(step.get("content", []))
+            if content.get("type") == "audio" and content.get("data")
+        )
+        audio_bytes = base64.b64decode(audio_base64, validate=True)
+        with wave.open(io.BytesIO(audio_bytes), "rb") as audio_file:
+            frame_count = audio_file.getnframes()
+            sample_rate_hz = audio_file.getframerate()
+            channels = audio_file.getnchannels()
+            sample_width_bytes = audio_file.getsampwidth()
+            compression = audio_file.getcomptype()
+            duration_ms = round(frame_count * 1000 / sample_rate_hz)
+    except (
+        AttributeError,
+        KeyError,
+        StopIteration,
+        TypeError,
+        ValueError,
+        wave.Error,
+        ZeroDivisionError,
+    ) as error:
+        logger.warning(
+            "Gemini TTS response decode failure status=%s error_type=%s",
+            response.status_code,
+            type(error).__name__,
+        )
+        raise GeminiTtsError("Gemini TTS returned invalid audio.", 502) from error
+
+    if not audio_bytes.startswith(b"RIFF"):
+        logger.warning(
+            "Gemini TTS response has unsupported container status=%s",
+            response.status_code,
+        )
+        raise GeminiTtsError("Gemini TTS returned an unsupported audio format.", 502)
+
+    response_model = response_body.get("model")
+    response_steps = response_body.get("steps")
+    step_types = sorted({
+        str(step.get("type"))
+        for step in response_steps
+        if isinstance(step, dict) and step.get("type")
+    }) if isinstance(response_steps, list) else []
+    content_types = sorted({
+        str(content.get("type"))
+        for step in response_steps
+        if isinstance(step, dict) and isinstance(step.get("content"), list)
+        for content in step["content"]
+        if isinstance(content, dict) and content.get("type")
+    }) if isinstance(response_steps, list) else []
+    logger.info(
+        "Gemini TTS upstream success status=%s model=%s response_model=%s "
+        "response_steps=%s content_types=%s audio_format=wav compression=%s "
+        "sample_rate_hz=%s channels=%s sample_width_bytes=%s frames=%s duration_ms=%s bytes=%s",
+        response.status_code,
+        GEMINI_TTS_MODEL,
+        response_model if isinstance(response_model, str) else "not-reported",
+        ",".join(step_types),
+        ",".join(content_types),
+        compression,
+        sample_rate_hz,
+        channels,
+        sample_width_bytes,
+        frame_count,
+        duration_ms,
+        len(audio_bytes),
+    )
+
+    locale = {
+        "english": "en (requested)",
+        "pidgin": "pcm-NG (requested)",
+        "follow-me": "model-selected",
+    }[language_mode]
+    return {
+        "audio_base64": audio_base64,
+        "model": GEMINI_TTS_MODEL,
+        "voice": GEMINI_TTS_VOICE,
+        "locale": locale,
+        "duration_ms": duration_ms,
+    }
 
 # Bounds a hung provider call. Generations run in worker threads, so a slow
 # call never blocks the event loop; this timeout turns "hangs forever" into
@@ -88,6 +288,14 @@ CREATE_TASK_TOOL = types.FunctionDeclaration(
                 description="ISO 8601 date or date-time in the user's timezone. Include the requested time when specified.",
             ),
             "priority": types.Schema(type="STRING", enum=["low", "medium", "high"]),
+            "reminder_time": types.Schema(
+                type="STRING",
+                description=(
+                    "ISO 8601 date-time for a notification reminder. For a timed "
+                    "deadline, default to 30 minutes before the deadline unless the "
+                    "user specifies a time or declines reminders."
+                ),
+            ),
         },
         required=["title"],
     ),
@@ -109,6 +317,14 @@ UPDATE_TASK_TOOL = types.FunctionDeclaration(
                 description="ISO 8601 date or date-time in the user's timezone; preserve any time the user specified.",
             ),
             "priority": types.Schema(type="STRING", enum=["low", "medium", "high"]),
+            "reminder_time": types.Schema(
+                type="STRING",
+                description=(
+                    "ISO 8601 date-time for a notification reminder. For a timed "
+                    "deadline, default to 30 minutes before the deadline unless the "
+                    "user specifies a time or declines reminders."
+                ),
+            ),
         },
         required=["task_name"],
     ),

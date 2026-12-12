@@ -1,20 +1,23 @@
-import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
+import { useSpeechRecognitionEvent } from 'expo-speech-recognition';
+
+import { getSpeechService } from './voice';
+import type { SpeechServiceOptions } from './voice';
 
 export async function requestSpeechPermissions(): Promise<boolean> {
-  const result = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
-  return result.granted;
+  return getSpeechService().requestPermissions();
 }
 
-export function startListening() {
-  ExpoSpeechRecognitionModule.start({
+export function startListening(options?: SpeechServiceOptions) {
+  getSpeechService().start({
     lang: 'en-US',
-    interimResults: true, // fires partial results as you speak, not just the final one
-    continuous: true, // keeps listening until explicitly stopped, not just one phrase
+    interimResults: true,
+    continuous: true,
+    ...options,
   });
 }
 
 export function stopListening() {
-  ExpoSpeechRecognitionModule.stop();
+  getSpeechService().stop();
 }
 
 export { useSpeechRecognitionEvent };

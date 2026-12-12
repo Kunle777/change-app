@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import logging
 import re
 from datetime import date, datetime, timedelta, timezone
@@ -94,12 +95,119 @@ _PROPOSAL_RITUAL_CLAIM = re.compile(
     r"use (the|its) buttons",
     re.I,
 )
-# A function call leaked as text (fenced or bare JSON naming a task tool).
-# Never legitimate user-facing content: the real channel is the tool call.
-_TOOL_JSON_LEAK = re.compile(
-    r"""["']name["']\s*:\s*["'](create_task|update_task|delete_task)["']""",
-    re.I,
+# A function call leaked as text. Never legitimate user-facing content: the
+# structured function call is the only channel, so anything shaped like a
+# call — tool names, fenced payloads, mutation-key JSON, text-form calls —
+# must never reach chat, whether or not it parses.
+_TOOL_NAMES = ("create_task", "update_task", "delete_task", "select_task")
+_TOOL_NAME_MENTION = re.compile(
+    r"\b(create_task|update_task|delete_task|select_task)\b", re.I
 )
+_MUTATION_KEY_JSON = re.compile(
+    r'"(task_name|due_date|due_date_is_all_day|priority|task_id)"\s*:'
+)
+_TITLE_KEY_JSON = re.compile(r'"title"\s*:')
+_FENCED_BLOCK = re.compile(r"```.*?```", re.S)
+
+
+def _contains_tool_shaped_content(text: str) -> bool:
+    if not text:
+        return False
+    if _TOOL_NAME_MENTION.search(text):
+        return True
+    if "{" not in text:
+        return False
+    for fence in _FENCED_BLOCK.findall(text):
+        if "{" in fence:
+            return True
+    if _MUTATION_KEY_JSON.search(text):
+        return True
+    return bool(_TITLE_KEY_JSON.search(text))
+
+
+def _json_object_spans(text: str) -> list[tuple[int, int]]:
+    """Spans of top-level balanced {...} regions, ignoring braces in strings."""
+    spans = []
+    depth = 0
+    start = -1
+    in_string = False
+    escaped = False
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            if depth == 0:
+                start = index
+            depth += 1
+        elif char == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and start >= 0:
+                    spans.append((start, index + 1))
+                    start = -1
+    return spans
+
+
+def _action_from_object(obj: object) -> tuple[str, dict] | None:
+    if not isinstance(obj, dict):
+        return None
+    name = obj.get("name")
+    if isinstance(name, str) and name.lower() in _TOOL_NAMES:
+        for key in ("args", "arguments", "parameters"):
+            args = obj.get(key)
+            if isinstance(args, dict):
+                return name.lower(), args
+        return name.lower(), {}
+    keys = set(obj)
+    if "task_name" in keys and keys <= {
+        "task_name", "task_id", "due_date", "due_date_is_all_day", "priority"
+    }:
+        return "update_task", {key: obj[key] for key in keys}
+    if "title" in keys and keys <= {
+        "title", "due_date", "due_date_is_all_day", "priority"
+    }:
+        return "create_task", {key: obj[key] for key in keys}
+    return None
+
+
+def _extract_text_action(text: str) -> tuple[str, dict] | None:
+    """Recover exactly one action from tool-shaped model text.
+
+    Returns (tool_name, arguments) when the text carries a single parseable
+    action and nothing else action-shaped; otherwise None. Multiple,
+    ambiguous, or listing-shaped payloads never recover: one action per
+    message, no guessing.
+    """
+    if not text or "{" not in text:
+        return None
+    spans = sorted(_json_object_spans(text), key=lambda span: (span[0], -span[1]))
+    actions = []
+    kept: list[tuple[int, int]] = []
+    for start, end in spans:
+        if any(kept_start <= start and end <= kept_end for kept_start, kept_end in kept):
+            continue
+        kept.append((start, end))
+        preceding = text[:start].rstrip()
+        if preceding.endswith("["):
+            continue
+        try:
+            obj = json.loads(text[start:end])
+        except ValueError:
+            continue
+        mapped = _action_from_object(obj)
+        if mapped is not None:
+            actions.append(mapped)
+    if len(actions) != 1:
+        return None
+    return actions[0]
 
 
 def sanitize_assistant_response(text: str | None) -> str:
@@ -117,7 +225,7 @@ def _safe_model_response(
         _ACTION_SUCCESS_CLAIM.search(value)
         or (action_requested and _EXECUTION_PROGRESS_CLAIM.search(value))
         or (not tool_called and _PROPOSAL_RITUAL_CLAIM.search(value))
-        or _TOOL_JSON_LEAK.search(value)
+        or _contains_tool_shaped_content(value)
     ):
         if action_requested:
             return "I haven't changed anything yet. What date, time, or other details should I use?"
@@ -508,6 +616,27 @@ async def _response_for_saved_interaction(
         if action:
             pending_summary = sanitize_assistant_response(action.summary)
             pending_kind = action.tool_name
+    resolved_task_id = None
+    resolved_title = None
+    resolved_reminder_time = None
+    resolved_priority_reminder = None
+    if interaction.resolved_action_id:
+        result = await db.execute(
+            select(PendingAction).where(
+                PendingAction.id == interaction.resolved_action_id,
+                PendingAction.user_id == interaction.user_id,
+            )
+        )
+        resolved = result.scalar_one_or_none()
+        if resolved is not None and isinstance(resolved.outcome, dict):
+            if isinstance(resolved.outcome.get("task_id"), str):
+                resolved_task_id = resolved.outcome["task_id"]
+            if isinstance(resolved.outcome.get("title"), str):
+                resolved_title = resolved.outcome["title"]
+            if isinstance(resolved.outcome.get("reminder_time"), str):
+                resolved_reminder_time = resolved.outcome["reminder_time"]
+            if isinstance(resolved.outcome.get("priority_reminder"), bool):
+                resolved_priority_reminder = resolved.outcome["priority_reminder"]
     return ChatResponse(
         intent=interaction.intent or "general_coaching",
         message=sanitize_assistant_response(interaction.response),
@@ -527,6 +656,10 @@ async def _response_for_saved_interaction(
             else None
         ),
         resolved_action_status=interaction.resolved_action_status,
+        resolved_task_id=resolved_task_id,
+        resolved_title=resolved_title,
+        resolved_reminder_time=resolved_reminder_time,
+        resolved_priority_reminder=resolved_priority_reminder,
         pending_action_summary=pending_summary,
         pending_action_kind=pending_kind,
         idempotent_replay=True,
@@ -807,6 +940,52 @@ async def handle_chat(
             logger.exception("Idempotency lock release failed")
 
 
+async def _recover_text_action(
+    db: AsyncSession,
+    user,
+    conversation_id,
+    text: str | None,
+    coaching,
+) -> tuple[str, dict] | None:
+    """Stage ONE action leaked as model text, or None when unsafe.
+
+    Recovery is stricter than a structured call: it always stages for
+    confirmation (never executes), never recovers destructive tools, and
+    respects the turn's allowed tool set. Validation, ownership, staging,
+    and ambiguity handling all run through handle_tool_call — there is no
+    second action system.
+    """
+    parsed = _extract_text_action(text or "")
+    if parsed is None:
+        return None
+    tool_name, arguments = parsed
+    if tool_name in ("delete_task", "select_task"):
+        return None
+    if coaching.allow_tools:
+        if tool_name not in coaching.allowed_tool_names:
+            return None
+    elif tool_name not in ("create_task", "update_task"):
+        return None
+    elif not (
+        coaching.plan.action_intent
+        or re.search(rf"\b{tool_name}\b", text or "", re.I)
+    ):
+        # The gate saw no action and the text never names the tool: an
+        # example payload, not a proposal. Blocked downstream, not staged.
+        return None
+    outcome = await action_service.handle_tool_call(
+        db,
+        user=user,
+        conversation_id=conversation_id,
+        tool_name=tool_name,
+        arguments=arguments if isinstance(arguments, dict) else {},
+        eligible=True,
+        force_confirmation=True,
+        request_message=coaching.action_request_message,
+    )
+    return tool_name, outcome
+
+
 async def _handle_chat_inner(
     db: AsyncSession,
     user: User,
@@ -924,6 +1103,26 @@ async def _handle_chat_inner(
                     user_id, applicable_pending_id
                 ),
                 resolved_action_status=resolved_status,
+                resolved_task_id=(
+                    outcome.get("task_id")
+                    if isinstance(outcome.get("task_id"), str)
+                    else None
+                ),
+                resolved_title=(
+                    outcome.get("title")
+                    if isinstance(outcome.get("title"), str)
+                    else None
+                ),
+                resolved_reminder_time=(
+                    outcome.get("reminder_time")
+                    if isinstance(outcome.get("reminder_time"), str)
+                    else None
+                ),
+                resolved_priority_reminder=(
+                    outcome.get("priority_reminder")
+                    if isinstance(outcome.get("priority_reminder"), bool)
+                    else None
+                ),
             )
         if _AMBIGUOUS_CONFIRMATION.match(message.strip()):
             final_message = "Please confirm or reject the proposed action using its buttons, or reply with a clear Yes or No."
@@ -1017,12 +1216,21 @@ async def _handle_chat_inner(
             context_payload=coaching.context_payload,
         )
         tool_call = generated.get("tool_call")
+        outcome = None
         if tool_call is None:
-            final_message = _safe_model_response(
-                generated.get("text"),
-                action_requested=coaching.plan.action_intent,
-                tool_called=False,
+            recovered = await _recover_text_action(
+                db, user, conversation.id, generated.get("text"), coaching
             )
+            if recovered is None:
+                final_message = _safe_model_response(
+                    generated.get("text"),
+                    action_requested=coaching.plan.action_intent,
+                    tool_called=False,
+                )
+            else:
+                tool_name, outcome = recovered
+                tool_used = True
+                tool_name_used = tool_name
         else:
             raw_tool_name = tool_call.get("name")
             tool_name = raw_tool_name if isinstance(raw_tool_name, str) else ""
@@ -1044,6 +1252,7 @@ async def _handle_chat_inner(
                 force_confirmation=coaching.require_confirmation,
                 request_message=coaching.action_request_message,
             )
+        if outcome is not None:
             if outcome.get("status") in (
                 "awaiting_confirmation",
                 "awaiting_selection",
@@ -1056,8 +1265,13 @@ async def _handle_chat_inner(
                 status = outcome.get("status")
                 if status in {"created", "updated", "cancelled"}:
                     final_message = _action_response(outcome)
-                elif status == "error" and "due_date or priority" in outcome.get("reason", ""):
-                    final_message = "What date and time, or priority, should I use for that task?"
+                elif status == "error" and outcome.get("reason", "").startswith(
+                    "update_task requires"
+                ):
+                    final_message = (
+                        "What date and time, priority, or reminder "
+                        "should I use for that task?"
+                    )
                 else:
                     final_message = _action_response(outcome)
     except Exception as error:

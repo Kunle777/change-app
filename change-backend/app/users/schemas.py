@@ -1,8 +1,10 @@
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class CountryUpdate(BaseModel):
-    country_code: str  # ISO 3166-1 alpha-2, e.g. "NG", "US"
+    # ISO 3166-1 alpha-2, e.g. "NG", "US". Rejects malformed values with 422
+    # before they can reach the String(2) column.
+    country_code: str = Field(pattern=r"^[A-Za-z]{2}$")
 
 
 class EntitlementsResponse(BaseModel):

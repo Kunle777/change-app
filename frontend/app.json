@@ -53,8 +53,8 @@
       [
         "expo-speech-recognition",
         {
-          "microphonePermission": "Allow Change to use the microphone for voice capture in Brain Dump.",
-          "speechRecognitionPermission": "Allow Change to use speech recognition to transcribe your Brain Dump."
+          "microphonePermission": "Allow Elvyn to use the microphone for voice input.",
+          "speechRecognitionPermission": "Allow Elvyn to use speech recognition to transcribe your voice."
         }
       ],
       "expo-secure-store",

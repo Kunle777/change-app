@@ -4,6 +4,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+from zoneinfo import ZoneInfo
 
 os.environ.setdefault(
     "DATABASE_URL",
@@ -14,6 +15,12 @@ from app.ai import action_service  # noqa: E402
 from app.ai import routers as ai_routers  # noqa: E402
 from app.ai import service as ai_service  # noqa: E402
 from app.ai import tool_executor  # noqa: E402
+from app.ai import context_service as coaching_context  # noqa: E402
+from app.ai.behavior import BehaviorFacts  # noqa: E402
+from app.ai.checkin_context import CheckInFacts  # noqa: E402
+from app.ai.progress_context import ProgressFacts  # noqa: E402
+from app.ai.task_context import TaskFacts  # noqa: E402
+from app.memory.retrieval import RetrievalResult  # noqa: E402
 
 
 class FakeResult:
@@ -371,7 +378,9 @@ class AIActionTests(unittest.IsolatedAsyncioTestCase):
             await tool_executor.validate_confirmation_tool(
                 FakeSession(), user, "update_task", {"task_id": "not-a-uuid", "due_date": "2026-10-19"}
             )
-        with self.assertRaisesRegex(ValueError, "requires a due_date or priority"):
+        with self.assertRaisesRegex(
+            ValueError, "requires a due_date, priority, or reminder_time"
+        ):
             await tool_executor.validate_confirmation_tool(
                 FakeSession(), user, "update_task", {"task_id": str(uuid.uuid4())}
             )
@@ -1257,6 +1266,528 @@ class AIActionTests(unittest.IsolatedAsyncioTestCase):
                 reference,
             )
         )
+
+
+def _recovery_coaching(**overrides):
+    values = dict(
+        intent="general_coaching",
+        plan=SimpleNamespace(action_intent=True),
+        system_prompt="sys",
+        history=[],
+        context_payload="",
+        allow_tools=True,
+        allowed_tool_names=frozenset({"create_task", "update_task"}),
+        action_request_message="Add a task to read on C Sharp for December 13, 2026 at 4 PM",
+        require_confirmation=True,
+        memory_sources=[],
+        context_used="",
+        freshness=SimpleNamespace(tier=SimpleNamespace(value="rich")),
+    )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+class TextActionRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bare_payload_recovers_through_staging(self):
+        user = SimpleNamespace(id=uuid.uuid4())
+        db = FakeSession()
+        coaching = _recovery_coaching()
+        staged_id = uuid.uuid4()
+        outcome = {
+            "status": "awaiting_confirmation",
+            "pending_action_id": str(staged_id),
+            "summary": 'Add task "read on C Sharp" due 2026-12-13T16:00:00?',
+            "kind": "create_task",
+        }
+        with patch.object(
+            action_service, "handle_tool_call", new=AsyncMock(return_value=outcome)
+        ) as handle:
+            recovered = await ai_service._recover_text_action(
+                db,
+                user,
+                uuid.uuid4(),
+                '{"title": "read on C Sharp", "due_date": "2026-12-13T16:00:00"}',
+                coaching,
+            )
+        self.assertIsNotNone(recovered)
+        tool_name, result = recovered
+        self.assertEqual(tool_name, "create_task")
+        self.assertEqual(result, outcome)
+        handle.assert_awaited_once()
+        _, kwargs = handle.await_args
+        self.assertTrue(kwargs["eligible"])
+        self.assertTrue(kwargs["force_confirmation"])
+
+    async def test_named_update_payload_recovers(self):
+        user = SimpleNamespace(id=uuid.uuid4())
+        db = FakeSession()
+        coaching = _recovery_coaching()
+        outcome = {"status": "awaiting_confirmation", "pending_action_id": str(uuid.uuid4())}
+        with patch.object(
+            action_service, "handle_tool_call", new=AsyncMock(return_value=outcome)
+        ) as handle:
+            recovered = await ai_service._recover_text_action(
+                db,
+                user,
+                uuid.uuid4(),
+                'I will call update_task({"task_name": "Finish website", '
+                '"due_date": "2026-12-13"}) for you.',
+                coaching,
+            )
+        self.assertIsNotNone(recovered)
+        self.assertEqual(recovered[0], "update_task")
+        handle.assert_awaited_once()
+
+    async def test_destructive_and_disallowed_shapes_never_recover(self):
+        user = SimpleNamespace(id=uuid.uuid4())
+        coaching = _recovery_coaching()
+        with patch.object(
+            action_service, "handle_tool_call", new=AsyncMock()
+        ) as handle:
+            self.assertIsNone(
+                await ai_service._recover_text_action(
+                    FakeSession(), user, uuid.uuid4(),
+                    '{"name": "delete_task", "args": {"task_name": "Old"}}',
+                    coaching,
+                )
+            )
+            create_only = _recovery_coaching(
+                allowed_tool_names=frozenset({"create_task"})
+            )
+            self.assertIsNone(
+                await ai_service._recover_text_action(
+                    FakeSession(), user, uuid.uuid4(),
+                    '{"task_name": "Finish website", "due_date": "2026-12-13"}',
+                    create_only,
+                )
+            )
+            self.assertIsNone(
+                await ai_service._recover_text_action(
+                    FakeSession(), user, uuid.uuid4(),
+                    "Just some prose without braces.",
+                    coaching,
+                )
+            )
+        handle.assert_not_awaited()
+
+    async def test_gate_miss_recovers_only_with_positive_signal(self):
+        user = SimpleNamespace(id=uuid.uuid4())
+        outcome = {"status": "awaiting_confirmation", "pending_action_id": str(uuid.uuid4())}
+        missed = _recovery_coaching(
+            allow_tools=False,
+            allowed_tool_names=frozenset(),
+            plan=SimpleNamespace(action_intent=False),
+        )
+        with patch.object(
+            action_service, "handle_tool_call", new=AsyncMock(return_value=outcome)
+        ) as handle:
+            named = await ai_service._recover_text_action(
+                FakeSession(), user, uuid.uuid4(),
+                'update_task({"task_name": "Finish website", "due_date": "2026-12-13"})',
+                missed,
+            )
+            self.assertIsNotNone(named)
+            self.assertEqual(named[0], "update_task")
+            # An unnamed example payload on a non-action turn is blocked, not staged.
+            self.assertIsNone(
+                await ai_service._recover_text_action(
+                    FakeSession(), user, uuid.uuid4(),
+                    'For example: {"title": "Buy milk"}',
+                    missed,
+                )
+            )
+        handle.assert_awaited_once()
+
+    async def test_chat_flow_stages_card_from_text_payload(self):
+        user = SimpleNamespace(id=uuid.uuid4())
+        conversation = SimpleNamespace(id=uuid.uuid4(), updated_at=datetime.now(timezone.utc))
+        latest = SimpleNamespace(pending_action_id=None)
+        db = FakeSession()
+        coaching = _recovery_coaching()
+        staged_id = uuid.uuid4()
+        staged = {
+            "status": "awaiting_confirmation",
+            "pending_action_id": str(staged_id),
+            "summary": 'Add task "read on C Sharp" due 2026-12-13T16:00:00?',
+            "kind": "create_task",
+        }
+        model_text = (
+            '{"title": "read on C Sharp", "due_date": "2026-12-13T16:00:00"}'
+        )
+        with patch.object(
+            ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
+        ), patch.object(
+            ai_service, "load_recent_turns", new=AsyncMock(return_value=[latest])
+        ), patch.object(
+            ai_service, "assemble_coaching_context", new=AsyncMock(return_value=coaching)
+        ), patch.object(
+            ai_service.gemini, "generate_chat_response_with_tools",
+            return_value={"text": model_text, "tool_call": None},
+        ), patch.object(
+            action_service, "handle_tool_call", new=AsyncMock(return_value=staged)
+        ), patch.object(
+            ai_service, "enqueue_memory_source_index", new=Mock()
+        ):
+            result = await ai_service.handle_chat(
+                db, user, "I need to read on C Sharp for December 13, 2026 at 4 PM",
+                conversation_id=conversation.id,
+            )
+        self.assertIsNotNone(result.pending_action_id)
+        self.assertEqual(result.pending_action_kind, "create_task")
+        self.assertIn("haven't changed anything yet", result.message)
+        self.assertNotIn("{", result.message)
+        self.assertNotIn('"title"', result.message)
+
+    async def test_chat_flow_replaces_unrecoverable_payload(self):
+        user = SimpleNamespace(id=uuid.uuid4())
+        conversation = SimpleNamespace(id=uuid.uuid4(), updated_at=datetime.now(timezone.utc))
+        latest = SimpleNamespace(pending_action_id=None)
+        db = FakeSession()
+        coaching = _recovery_coaching()
+        with patch.object(
+            ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
+        ), patch.object(
+            ai_service, "load_recent_turns", new=AsyncMock(return_value=[latest])
+        ), patch.object(
+            ai_service, "assemble_coaching_context", new=AsyncMock(return_value=coaching)
+        ), patch.object(
+            ai_service.gemini, "generate_chat_response_with_tools",
+            return_value={"text": '```json\n{"task_name": "X",\n```', "tool_call": None},
+        ), patch.object(
+            action_service, "handle_tool_call", new=AsyncMock()
+        ) as handle, patch.object(
+            ai_service, "enqueue_memory_source_index", new=Mock()
+        ):
+            result = await ai_service.handle_chat(
+                db, user, "Move something", conversation_id=conversation.id
+            )
+        handle.assert_not_awaited()
+        self.assertIsNone(result.pending_action_id)
+        self.assertIn("haven't changed anything yet", result.message)
+
+
+async def _direct_gather(owner_id, jobs):
+    """Run branch loaders without real sessions; loaders are stubbed per test."""
+    gathered = {}
+    for name, loader, args, kwargs in jobs:
+        gathered[name] = await loader(FakeSession(), *args, **kwargs)
+    return gathered
+
+
+def _stubbed_branches(test_case):
+    test_case.enterContext(
+        patch.object(coaching_context, "_gather_branches", new=_direct_gather)
+    )
+    test_case.enterContext(
+        patch.object(
+            coaching_context,
+            "resolve_user_timezone",
+            new=AsyncMock(return_value=ZoneInfo("Africa/Lagos")),
+        )
+    )
+    freshness = SimpleNamespace(
+        to_prompt_line=lambda: "", tier=SimpleNamespace(value="rich")
+    )
+    stubs = {
+        "load_open_tasks": [],
+        "compute_data_freshness": freshness,
+        "load_task_facts": TaskFacts("none_found", ""),
+        "load_task_history_facts": TaskFacts("none_found", ""),
+        "load_behavior_observations": BehaviorFacts("not_needed", ""),
+        "load_checkin_facts": CheckInFacts("not_needed", ""),
+        "load_progress_facts": ProgressFacts("not_needed"),
+        "retrieve_memories": RetrievalResult("not_needed"),
+    }
+    for name, value in stubs.items():
+        test_case.enterContext(
+            patch.object(coaching_context, name, new=AsyncMock(return_value=value))
+        )
+
+
+class NoToolsNoticeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._exit_stack = None
+
+    def enterContext(self, context_manager):
+        if self._exit_stack is None:
+            import contextlib
+
+            self._exit_stack = contextlib.ExitStack()
+            self.addCleanup(self._exit_stack.close)
+        return self._exit_stack.enter_context(context_manager)
+
+    async def test_no_tools_turn_tells_the_model(self):
+        _stubbed_branches(self)
+        coaching = await coaching_context.assemble_coaching_context(
+            FakeSession(),
+            user_id=uuid.uuid4(),
+            message="write me a python script",
+            conversation_id=uuid.uuid4(),
+            preloaded_turns=[],
+        )
+        self.assertFalse(coaching.allow_tools)
+        self.assertIn("no task tools are available this turn", coaching.system_prompt)
+        self.assertIn("Do not propose", coaching.system_prompt)
+
+    async def test_action_turn_has_tools_and_no_notice(self):
+        _stubbed_branches(self)
+        coaching = await coaching_context.assemble_coaching_context(
+            FakeSession(),
+            user_id=uuid.uuid4(),
+            message="Add a task to call mum tomorrow",
+            conversation_id=uuid.uuid4(),
+            preloaded_turns=[],
+        )
+        self.assertTrue(coaching.allow_tools)
+        self.assertEqual(coaching.allowed_tool_names, frozenset({"create_task"}))
+        self.assertNotIn("no task tools are available", coaching.system_prompt)
+
+
+class ReminderToolTests(unittest.IsolatedAsyncioTestCase):
+    def _lagos_user(self):
+        return SimpleNamespace(id=uuid.uuid4(), last_active_timezone="Africa/Lagos")
+
+    def _task_row(self, **overrides):
+        values = dict(
+            id=uuid.uuid4(),
+            title="Finish website",
+            due_date=datetime(2026, 12, 13, 15, 0, tzinfo=timezone.utc),
+            due_date_is_all_day=False,
+            reminder_time=None,
+            priority=tool_executor.PriorityEnum.medium,
+            status=tool_executor.StatusEnum.pending,
+            is_deleted=False,
+            created_at=datetime.now(timezone.utc),
+            priority_reminder=False,
+        )
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    async def test_create_validation_keeps_reminder(self):
+        user = self._lagos_user()
+        normalized, summary = await tool_executor.validate_confirmation_tool(
+            FakeSession(),
+            user,
+            "create_task",
+            {
+                "title": "read on C Sharp",
+                "due_date": "2026-12-13T16:00:00",
+                "reminder_time": "2026-12-13T15:30:00",
+            },
+            request_message="Add a task to read on C Sharp for December 13, 2026 at 4 PM",
+        )
+        self.assertEqual(normalized["reminder_time"], "2026-12-13T14:30:00+00:00")
+        self.assertIn("reminder at 2026-12-13T15:30:00", summary)
+
+    async def test_create_validation_rejects_bad_reminder(self):
+        user = self._lagos_user()
+        base = {"title": "read on C Sharp", "due_date": "2026-12-13T16:00:00"}
+        message = "Add a task to read on C Sharp for December 13, 2026 at 4 PM"
+        with self.assertRaisesRegex(ValueError, "cannot be after the deadline"):
+            await tool_executor.validate_confirmation_tool(
+                FakeSession(), user, "create_task",
+                {**base, "reminder_time": "2026-12-13T17:00:00"},
+                request_message=message,
+            )
+        with self.assertRaisesRegex(ValueError, "needs a specific time"):
+            await tool_executor.validate_confirmation_tool(
+                FakeSession(), user, "create_task",
+                {**base, "reminder_time": "2026-12-13"},
+                request_message=message,
+            )
+
+    async def test_create_execution_preserves_all_day_and_reminder(self):
+        user = self._lagos_user()
+        created = SimpleNamespace(
+            id=uuid.uuid4(),
+            title="Buy milk",
+            reminder_time=datetime(2026, 12, 13, 14, 30, tzinfo=timezone.utc),
+            priority_reminder=False,
+        )
+        with patch.object(
+            tool_executor.task_service, "create_task", new=AsyncMock(return_value=created)
+        ) as create:
+            result = await tool_executor.execute_tool(
+                FakeSession(),
+                user,
+                "create_task",
+                {
+                    "title": "Buy milk",
+                    "due_date": "2026-12-13T22:59:00+00:00",
+                    "due_date_is_all_day": True,
+                    "reminder_time": "2026-12-13T14:30:00+00:00",
+                    "priority": "medium",
+                },
+            )
+        payload = create.await_args.args[1]
+        self.assertTrue(payload.due_date_is_all_day)
+        self.assertEqual(
+            payload.reminder_time, datetime(2026, 12, 13, 14, 30, tzinfo=timezone.utc)
+        )
+        self.assertEqual(result["status"], "created")
+        self.assertEqual(result["reminder_time"], "2026-12-13T14:30:00+00:00")
+        self.assertFalse(result["priority_reminder"])
+
+    async def test_update_with_reminder_only_stages(self):
+        user = self._lagos_user()
+        task = self._task_row()
+        db = FakeSession([task])
+        normalized, summary = await tool_executor.validate_confirmation_tool(
+            db, user, "update_task",
+            {"task_name": "Finish website", "reminder_time": "2026-12-13T14:00:00"},
+        )
+        self.assertEqual(normalized["reminder_time"], "2026-12-13T13:00:00+00:00")
+        self.assertIn("reminder", summary)
+        self.assertIn("reminder_time", normalized["_expected_state"])
+
+    async def test_update_reminder_after_deadline_is_rejected(self):
+        user = self._lagos_user()
+        task = self._task_row()
+        with self.assertRaisesRegex(ValueError, "cannot be after the deadline"):
+            await tool_executor.validate_confirmation_tool(
+                FakeSession([task]), user, "update_task",
+                {"task_name": "Finish website", "reminder_time": "2026-12-13T17:00:00"},
+            )
+
+    async def test_update_execution_verifies_reminder(self):
+        user = self._lagos_user()
+        task = self._task_row()
+        updated = self._task_row(
+            reminder_time=datetime(2026, 12, 13, 13, 0, tzinfo=timezone.utc)
+        )
+        pending_args = {
+            "task_id": str(task.id),
+            "reminder_time": "2026-12-13T13:00:00+00:00",
+            "_expected_state": {
+                "due_date": "2026-12-13T15:00:00+00:00",
+                "due_date_is_all_day": False,
+                "priority": "medium",
+                "reminder_time": None,
+                "status": "pending",
+                "title": "Finish website",
+            },
+        }
+        with patch.object(
+            tool_executor.task_service, "get_task_by_id", new=AsyncMock(return_value=task)
+        ), patch.object(
+            tool_executor.task_service, "update_task", new=AsyncMock(return_value=updated)
+        ) as update:
+            result = await tool_executor.execute_tool(
+                FakeSession(), user, "update_task", pending_args
+            )
+        self.assertEqual(result["status"], "updated")
+        self.assertEqual(
+            update.await_args.kwargs["task_data"].reminder_time,
+            datetime(2026, 12, 13, 13, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(result["reminder_time"], "2026-12-13T13:00:00+00:00")
+
+    async def test_stale_when_reminder_changes_after_staging(self):
+        user = self._lagos_user()
+        task = self._task_row(
+            reminder_time=datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+        )
+        pending_args = {
+            "task_id": str(task.id),
+            "priority": "high",
+            "_expected_state": {
+                "due_date": "2026-12-13T15:00:00+00:00",
+                "due_date_is_all_day": False,
+                "priority": "medium",
+                "reminder_time": None,
+                "status": "pending",
+                "title": "Finish website",
+            },
+        }
+        with patch.object(
+            tool_executor.task_service, "get_task_by_id", new=AsyncMock(return_value=task)
+        ), patch.object(
+            tool_executor.task_service, "update_task", new=AsyncMock()
+        ) as update:
+            result = await tool_executor.execute_tool(
+                FakeSession(), user, "update_task", pending_args
+            )
+        self.assertEqual(result["status"], "stale")
+        update.assert_not_awaited()
+
+    async def test_confirm_keeps_scheduling_fields(self):
+        pending = SimpleNamespace(
+            id=uuid.uuid4(),
+            status="pending",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            tool_name="create_task",
+            arguments={"title": "Buy milk"},
+        )
+        user = SimpleNamespace(id=uuid.uuid4())
+        executed = {
+            "status": "created",
+            "task_id": "task-1",
+            "title": "Buy milk",
+            "reminder_time": "2026-12-13T14:30:00+00:00",
+            "priority_reminder": True,
+        }
+        with patch.object(
+            action_service, "execute_tool", new=AsyncMock(return_value=executed)
+        ):
+            result = await action_service.confirm_pending_action(
+                FakeSession(pending), user, pending.id
+            )
+        self.assertEqual(result["task_id"], "task-1")
+        self.assertEqual(result["reminder_time"], "2026-12-13T14:30:00+00:00")
+        self.assertTrue(result["priority_reminder"])
+        self.assertEqual(pending.outcome["task_id"], "task-1")
+
+    async def test_text_confirmation_returns_scheduling_fields(self):
+        user = SimpleNamespace(id=uuid.uuid4())
+        conversation = SimpleNamespace(
+            id=uuid.uuid4(), updated_at=datetime.now(timezone.utc)
+        )
+        pending_id = uuid.uuid4()
+        row = _pending_row(pending_id, tool_name="create_task")
+        db = FakeSession([row])
+        latest = SimpleNamespace(pending_action_id=pending_id)
+        outcome = {
+            "status": "created",
+            "task_id": "task-1",
+            "title": "Buy milk",
+            "reminder_time": "2026-12-13T14:30:00+00:00",
+            "priority_reminder": False,
+        }
+        with patch.object(
+            ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
+        ), patch.object(
+            ai_service, "load_recent_turns", new=AsyncMock(return_value=[latest])
+        ), patch.object(
+            action_service, "confirm_pending_action", new=AsyncMock(return_value=outcome)
+        ), patch.object(
+            ai_service, "assemble_coaching_context",
+            new=AsyncMock(side_effect=AssertionError("confirmation must not call Gemini")),
+        ):
+            result = await ai_service.handle_chat(
+                db, user, "Yes please", conversation_id=conversation.id
+            )
+        self.assertEqual(result.resolved_action_status, "created")
+        self.assertEqual(result.resolved_task_id, "task-1")
+        self.assertEqual(result.resolved_title, "Buy milk")
+        self.assertEqual(result.resolved_reminder_time, "2026-12-13T14:30:00+00:00")
+        self.assertFalse(result.resolved_priority_reminder)
+
+    def test_declarations_include_reminder_time(self):
+        from app.ai import gemini
+
+        declarations = {
+            declaration.name: declaration
+            for declaration in gemini.TASK_TOOLS.function_declarations
+        }
+        for tool_name in ("create_task", "update_task"):
+            properties = declarations[tool_name].parameters.properties
+            self.assertIn("reminder_time", properties)
+
+    def test_prompt_states_deadline_reminder_semantics(self):
+        from app.ai.prompt_builder import SYSTEM_PROMPT
+
+        self.assertIn("30 minutes before", SYSTEM_PROMPT)
+        self.assertIn("Never claim a notification was delivered", SYSTEM_PROMPT)
 
 
 if __name__ == "__main__":

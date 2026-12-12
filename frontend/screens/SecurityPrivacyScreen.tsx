@@ -104,7 +104,7 @@ export default function SecurityPrivacyScreen({ navigation }: Props) {
             <SettingsRow
               icon="sparkles-outline"
               title="AI processing"
-              subtitle="Let Elvyn run AI on your content: chat replies, dump parsing, voice and breakdowns. Off by default. Turning off never deletes anything."
+              subtitle="Let Elvyn run AI on your content: chat replies, dump parsing, voice and breakdowns. Gemini TTS sends spoken reply text to Google. Google may use inputs to improve products on its free API tier; paid-tier requests are not used for that, per Google's current terms. Off by default. Turning off never deletes anything."
               switchValue={settings.ai_processing}
               onSwitch={(next) => void toggle('ai_processing', next)}
               switchDisabled={saving !== null}

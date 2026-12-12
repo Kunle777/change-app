@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Alert, ScrollView, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import VoiceCaptureButton from '../components/VoiceCaptureButton';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import ElvynMascot from '../components/ElvynMascot';
@@ -245,9 +246,12 @@ export default function CheckInScreen({ route, navigation }: Props) {
                   padding: 14,
                   minHeight: 84,
                   textAlignVertical: 'top',
-                  marginBottom: 18,
+                  marginBottom: 10,
                 }}
               />
+              <View style={{ alignSelf: 'flex-start', marginBottom: 18 }}>
+                <VoiceCaptureButton onTranscript={setGoalToday} />
+              </View>
             </>
           ) : (
             <>
@@ -330,9 +334,12 @@ export default function CheckInScreen({ route, navigation }: Props) {
                   padding: 14,
                   minHeight: 76,
                   textAlignVertical: 'top',
-                  marginBottom: 18,
+                  marginBottom: 10,
                 }}
               />
+              <View style={{ alignSelf: 'flex-start', marginBottom: 18 }}>
+                <VoiceCaptureButton onTranscript={setReflectionText} />
+              </View>
             </>
           )}
 

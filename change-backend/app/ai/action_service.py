@@ -322,14 +322,19 @@ async def confirm_pending_action(
                 await db.commit()
             return {"status": PendingActionStatus.STALE.value}
         pending.status = PendingActionStatus.CONFIRMED.value
-        pending.outcome = {
-            "status": outcome.get("status", "error"),
-            **(
-                {"title": redact_internal_identifiers(outcome["title"])}
-                if isinstance(outcome.get("title"), str)
-                else {}
-            ),
-        }
+        kept_outcome: dict = {"status": outcome.get("status", "error")}
+        if isinstance(outcome.get("title"), str):
+            kept_outcome["title"] = redact_internal_identifiers(outcome["title"])
+        # Scheduling fields for the client's local notifications. Task IDs
+        # are routine API payload (the tasks API returns them); they never
+        # reach chat text, which only carries the redacted title.
+        if isinstance(outcome.get("task_id"), str):
+            kept_outcome["task_id"] = outcome["task_id"]
+        if isinstance(outcome.get("reminder_time"), str):
+            kept_outcome["reminder_time"] = outcome["reminder_time"]
+        if isinstance(outcome.get("priority_reminder"), bool):
+            kept_outcome["priority_reminder"] = outcome["priority_reminder"]
+        pending.outcome = kept_outcome
         if commit:
             await db.commit()
         return dict(pending.outcome)

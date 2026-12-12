@@ -426,6 +426,21 @@ async def assemble_coaching_context(
     if note:
         structured = f"{structured}\n\n{note}"
     extra = memory_prompt_section(memory, tz_name=timezone_name)
+    if tool_decision.offer_tools:
+        tool_note = None
+    else:
+        # The system prompt advertises task tools; on a turn with no
+        # function channel the model must hear that explicitly, or a small
+        # model improvises the proposal as text. If it parrots the notice
+        # instead, the internal-response marker replaces the echo.
+        tool_note = (
+            "Tool note: no task tools are available this turn. Do not propose, "
+            "narrate, or format task actions as calls or JSON; if the user seems "
+            "to want a task change, ask what date, time, or other details they want."
+        )
+    combined_instructions = "\n".join(
+        part for part in (additional_instructions, tool_note) if part
+    ) or None
     status = _retrieval_status_line(
         memory, tasks, behavior, checkins, historical_task_state, progress
     )
@@ -437,7 +452,7 @@ async def assemble_coaching_context(
         "",
         local_date,
         freshness.to_prompt_line(),
-        additional_instructions,
+        combined_instructions,
         extra_context=status,
     )
     sources = to_sources(memory.memories, timezone_name) if memory.state == "found" else []

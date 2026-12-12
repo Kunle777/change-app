@@ -1,3 +1,4 @@
+import logging
 import uuid
 
 from fastapi import Depends, HTTPException, status
@@ -9,6 +10,8 @@ from app.db_context import set_request_user
 from app.users.entitlements_models import FeatureEntitlements
 from app.users.security import decode_supabase_token
 from app.users.models import User
+
+logger = logging.getLogger(__name__)
 
 security = HTTPBearer(auto_error=False)
 
@@ -30,9 +33,10 @@ async def get_current_user(
         payload = decode_supabase_token(token)
         user_id = uuid.UUID(str(payload.get("sub")))
     except Exception as exc:
+        logger.warning("JWT verification failed: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Invalid authentication credentials: {exc}",
+            detail="Invalid authentication credentials",
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
 

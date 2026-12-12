@@ -2,7 +2,7 @@
  *  suites here must only import modules without native dependencies). */
 module.exports = {
   testEnvironment: 'node',
-  roots: ['<rootDir>/utils'],
+  roots: ['<rootDir>/utils', '<rootDir>/services/voice'],
   testMatch: ['**/*.test.ts'],
   transform: {
     '^.+\\.tsx?$': [

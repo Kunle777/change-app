@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, FlatList, Platform, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, Alert, AppState, FlatList, Platform, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
+import { useFocusEffect } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as Crypto from 'expo-crypto';
@@ -24,6 +25,18 @@ import {
 import type { ChatConversation } from '../services/ai';
 import { supabase } from '../services/supabase';
 import { getMyProfile } from '../services/users';
+import { getAutoSpeak, getSpokenLanguage } from '../services/preferences';
+import { cancelTaskReminder, rescheduleTaskReminder } from '../services/notifications';
+import {
+  DictationSession,
+  friendlySpeechErrorMessage,
+  getSelectedTtsProvider,
+  getSpeechService,
+  getTtsController,
+  resolveRecognitionLocale,
+  selectTtsProvider,
+} from '../services/voice';
+import type { TtsSnapshot } from '../services/voice';
 import { formatClock } from '../utils/chatFormat';
 import { mapConversationMessages, outcomeText } from '../utils/chatMessages';
 import { useColors } from '../theme/colors';
@@ -49,7 +62,218 @@ export default function AIScreen() {
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(true);
   const [firstName, setFirstName] = useState('');
+  const [listening, setListening] = useState(false);
+  const [voiceHint, setVoiceHint] = useState<string | null>(null);
+  const listeningRef = useRef(false);
+  // stop() still delivers one final transcript: ignore it after send, but
+  // expect it after a manual mic stop. Never accept another screen's audio.
+  const suppressTranscriptRef = useRef(false);
+  const expectingFinalRef = useRef(false);
+  const focusRef = useRef(true);
+  // Recognition events are module-global: this is true only between our
+  // own mic tap and our own stop/error/end, so only our own dictation
+  // session flips the dictation mic indicator.
+  const micOwnedRef = useRef(false);
+  const dictationRef = useRef<DictationSession | null>(null);
+  const idRef = useRef(0);
   const listRef = useRef<FlatList<ChatMessage>>(null);
+  const ttsController = getTtsController();
+  const [ttsSnapshot, setTtsSnapshot] = useState<TtsSnapshot>(() => ttsController.getSnapshot());
+
+  useEffect(() => {
+    const service = getSpeechService();
+    const offTranscript = service.onTranscript((transcript) => {
+      if (!transcript.text) return;
+      if (!focusRef.current || suppressTranscriptRef.current) return;
+      if (!listeningRef.current) {
+        if (!expectingFinalRef.current) return;
+        // Only a final closes the post-stop window: an interim must pass
+        // through without starving the collect window of a later final.
+        if (transcript.isFinal) expectingFinalRef.current = false;
+      }
+      dictationRef.current?.handleEvent({
+        kind: 'transcript',
+        text: transcript.text,
+        isFinal: transcript.isFinal,
+      });
+    });
+    const offError = service.onError((error) => {
+      if (!focusRef.current) return;
+      if (!listeningRef.current && !expectingFinalRef.current) return;
+      listeningRef.current = false;
+      micOwnedRef.current = false;
+      expectingFinalRef.current = false;
+      setListening(false);
+      if (error.code === 'permission') {
+        Alert.alert(
+          'Microphone needed',
+          friendlySpeechErrorMessage(error.code),
+          [{ text: 'OK' }],
+        );
+      } else {
+        setVoiceHint(friendlySpeechErrorMessage(error.code));
+      }
+    });
+    const offState = service.onStateChange((state) => {
+      if (!focusRef.current) return;
+      const active = state === 'listening';
+      // A foreign session starting must not flip our mic indicator; ends
+      // always apply because they can only turn a live session off.
+      if (active && !micOwnedRef.current) return;
+      listeningRef.current = active;
+      if (!active) {
+        micOwnedRef.current = false;
+        expectingFinalRef.current = false;
+        dictationRef.current?.handleEvent({ kind: 'ended' });
+      }
+      setListening(active);
+    });
+    return () => {
+      offTranscript();
+      offError();
+      offState();
+      dictationRef.current?.dispose();
+      dictationRef.current = null;
+      service.abort();
+    };
+  }, []);
+
+  const stopVoice = useCallback(() => {
+    if (!listeningRef.current) return;
+    listeningRef.current = false;
+    micOwnedRef.current = false;
+    expectingFinalRef.current = true;
+    setListening(false);
+    dictationRef.current?.stop();
+    getSpeechService().stop();
+  }, []);
+
+  useEffect(() => {
+    const offChange = ttsController.onChange((snapshot) => {
+      setTtsSnapshot(snapshot);
+      if (snapshot.status === 'error') {
+        setVoiceHint(snapshot.error ?? "Elvyn couldn't read that aloud. Please try again.");
+      } else if (snapshot.status === 'loading' || snapshot.status === 'speaking') {
+        setVoiceHint(null);
+      }
+    });
+    const offFailure = ttsController.onFailure((message, activeId) => {
+      if (!focusRef.current || !activeId) return;
+      void getSelectedTtsProvider().then((provider) => {
+        if (provider !== 'gemini') return;
+        Alert.alert(
+          'Gemini TTS is unavailable',
+          message || 'You can switch back to Device Voice. Your selected provider will not change unless you choose.',
+          [
+            { text: 'Keep Gemini', style: 'cancel' },
+            {
+              text: 'Switch to Device Voice',
+              onPress: () => void selectTtsProvider('device').catch(() => {
+                Alert.alert('Could not switch providers', 'Your selected voice provider is unchanged. Please try again.');
+              }),
+            },
+          ],
+        );
+      });
+    });
+    return () => {
+      offChange();
+      offFailure();
+    };
+  }, [ttsController]);
+
+  // Tab screens stay mounted, so stop speech whenever the chat loses focus.
+  useFocusEffect(
+    useCallback(() => {
+      focusRef.current = true;
+      return () => {
+        focusRef.current = false;
+        expectingFinalRef.current = false;
+        stopVoice();
+        void ttsController.stop();
+      };
+    }, [stopVoice, ttsController]),
+  );
+
+  // Never leave the microphone live or audio playing in the background.
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state !== 'background') return;
+      stopVoice();
+      void ttsController.stop();
+    });
+    return () => subscription.remove();
+  }, [stopVoice, ttsController]);
+
+  const maybeAutoSpeak = useCallback(async (id: string, text: string, chatCompleteAt: number) => {
+    if (await getAutoSpeak()) {
+      await ttsController.speakMessage(id, text, undefined, { conciseSpoken: true, chatCompleteAt });
+    }
+  }, [ttsController]);
+
+  const toggleSpeech = useCallback((message: ChatMessage) => {
+    stopVoice();
+    const active = ttsSnapshot.activeId === message.id
+      && ttsSnapshot.status !== 'idle'
+      && ttsSnapshot.status !== 'error';
+    if (active) {
+      void ttsController.stop();
+    } else {
+      void ttsController.speakMessage(message.id, message.text).then((result) => {
+        if (result === 'empty') setVoiceHint('There is nothing to read aloud in that message.');
+      });
+    }
+  }, [stopVoice, ttsController, ttsSnapshot]);
+
+  const toggleVoice = useCallback(async () => {
+    void ttsController.stop();
+    if (listeningRef.current) {
+      stopVoice();
+      return;
+    }
+    setVoiceHint(null);
+    const granted = await getSpeechService().requestPermissions();
+    if (!granted) {
+      Alert.alert(
+        'Microphone needed',
+        friendlySpeechErrorMessage('permission'),
+        [{ text: 'OK' }],
+      );
+      return;
+    }
+    try {
+      const [mode, capabilities] = await Promise.all([
+        getSpokenLanguage(),
+        getSpeechService().getCapabilities(),
+      ]);
+      const resolved = resolveRecognitionLocale(mode, capabilities);
+      suppressTranscriptRef.current = false;
+      expectingFinalRef.current = false;
+      dictationRef.current?.dispose();
+      dictationRef.current = new DictationSession({
+        onText: (text) => {
+          setVoiceHint(null);
+          setInput(text);
+        },
+      });
+      listeningRef.current = true;
+      micOwnedRef.current = true;
+      setListening(true);
+      getSpeechService().start({
+        lang: resolved.locale,
+        interimResults: true,
+        continuous: true,
+        detectLanguage: resolved.detectLanguage,
+        allowedLanguages: resolved.allowedLanguages,
+      });
+    } catch (error) {
+      console.log('Speech start failed:', error);
+      listeningRef.current = false;
+      micOwnedRef.current = false;
+      setListening(false);
+      setVoiceHint(friendlySpeechErrorMessage('unknown'));
+    }
+  }, [stopVoice, ttsController]);
 
   useEffect(() => {
     let active = true;
@@ -134,10 +358,13 @@ export default function AIScreen() {
   }, [messages, sending]);
 
   const push = useCallback((message: Omit<ChatMessage, 'id' | 'timestamp'>) => {
+    idRef.current += 1;
+    const id = `${Date.now()}-${idRef.current}-${message.role}`;
     setMessages((prev) => [
       ...prev,
-      { ...message, id: `${Date.now()}-${prev.length}-${message.role}`, timestamp: formatClock(new Date()) },
+      { ...message, id, timestamp: formatClock(new Date()) },
     ]);
+    return id;
   }, []);
 
   const rememberConversation = useCallback(async (id: string) => {
@@ -149,21 +376,50 @@ export default function AIScreen() {
     }
   }, []);
 
-  const send = useCallback(
-    async (text: string, opts?: { alreadyShown?: boolean; requestId?: string }) => {
-      const message = text.trim();
-      if (!message || sending) return;
+  // One shared send path for typed chat and dictation: same pipeline,
+  // same consent/memory/usage behavior, same bubbles, same auto-speak.
+  // Mirror the task screens: a chat-driven create/update (re)schedules the
+  // task's local notification, a chat-driven delete cancels it. Reschedule
+  // (cancel-then-set) converges when a confirmation is delivered twice.
+  const syncChatReminder = (
+    status: string | null | undefined,
+    taskId: unknown,
+    title: unknown,
+    reminderTime: unknown,
+    priorityReminder: unknown,
+  ) => {
+    if (typeof taskId !== 'string') return;
+    if (status === 'created' || status === 'updated') {
+      if (typeof reminderTime !== 'string') return;
+      const when = new Date(reminderTime);
+      if (Number.isNaN(when.getTime())) return;
+      void rescheduleTaskReminder(
+        taskId,
+        typeof title === 'string' && title ? title : 'Task',
+        when,
+        priorityReminder === true,
+      );
+    } else if (status === 'cancelled') {
+      void cancelTaskReminder(taskId);
+    }
+  };
+  const transmit = useCallback(
+    async (
+      message: string,
+      opts?: { alreadyShown?: boolean; requestId?: string },
+    ): Promise<{ replyText: string; aiId: string; chatCompleteAt: number } | null> => {
       const requestId = opts?.requestId ?? Crypto.randomUUID();
       if (!opts?.alreadyShown) push({ role: 'user', text: message });
       setInput('');
       setSending(true);
       try {
         const result = await sendChatMessage(message, conversationId, requestId);
+        const chatCompleteAt = Date.now();
         if (result.conversation_id) {
           setConversationId(result.conversation_id);
           void rememberConversation(result.conversation_id);
         }
-        push({
+        const aiId = push({
           role: 'ai',
           text: result.message,
           sources: result.memory_sources ?? [],
@@ -180,7 +436,15 @@ export default function AIScreen() {
               ? { ...item, pendingActionStatus: result.resolved_action_status }
               : item
           )));
+          syncChatReminder(
+            result.resolved_action_status,
+            result.resolved_task_id,
+            result.resolved_title,
+            result.resolved_reminder_time,
+            result.resolved_priority_reminder,
+          );
         }
+        return { replyText: result.message, aiId, chatCompleteAt };
       } catch (error) {
         const friendlyError = error instanceof AIClientError ? error.message : FRIENDLY_ERROR;
         push({
@@ -190,11 +454,28 @@ export default function AIScreen() {
           retryText: message,
           retryRequestId: requestId,
         });
+        return null;
       } finally {
         setSending(false);
       }
     },
-    [conversationId, push, rememberConversation, sending],
+    [conversationId, push, rememberConversation],
+  );
+
+  const send = useCallback(
+    async (text: string, opts?: { alreadyShown?: boolean; requestId?: string }) => {
+      const message = text.trim();
+      if (!message || sending) return;
+      stopVoice();
+      dictationRef.current?.dispose();
+      dictationRef.current = null;
+      suppressTranscriptRef.current = true;
+      expectingFinalRef.current = false;
+      setVoiceHint(null);
+      const delivered = await transmit(message, opts);
+      if (delivered) void maybeAutoSpeak(delivered.aiId, delivered.replyText, delivered.chatCompleteAt);
+    },
+    [maybeAutoSpeak, sending, stopVoice, transmit],
   );
 
   const retry = (failed: ChatMessage) => {
@@ -217,6 +498,15 @@ export default function AIScreen() {
         ? 'pending'
         : result.status;
       setMessages((prev) => prev.map((m) => (m.id === message.id ? { ...m, pendingActionStatus: displayedStatus } : m)));
+      if (confirm) {
+        syncChatReminder(
+          result.status,
+          result.task_id,
+          result.title,
+          result.reminder_time,
+          result.priority_reminder,
+        );
+      }
       push({
         role: 'ai',
         text: outcomeText(result.status, result.title ?? null, result.retryable)
@@ -237,7 +527,9 @@ export default function AIScreen() {
     setSending(true);
     try {
       const result = await getEveningSummary();
-      push({ role: 'ai', text: result.message });
+      const chatCompleteAt = Date.now();
+      const summaryId = push({ role: 'ai', text: result.message });
+      void maybeAutoSpeak(summaryId, result.message, chatCompleteAt);
     } catch (error) {
       console.log('Evening summary failed:', error);
       push({ role: 'ai', text: "I couldn't put your summary together just now. Please try again in a bit." });
@@ -311,6 +603,12 @@ export default function AIScreen() {
     setInput('');
     setHistoryVisible(false);
     setHistoryError(null);
+    stopVoice();
+    dictationRef.current?.dispose();
+    dictationRef.current = null;
+    suppressTranscriptRef.current = true;
+    expectingFinalRef.current = false;
+    setVoiceHint(null);
   };
 
   const lastAiIndex = (index: number) => messages[index + 1]?.role !== 'ai';
@@ -377,9 +675,16 @@ export default function AIScreen() {
                 message={item}
                 showAvatar={lastAiIndex(index)}
                 busy={decidingId !== null && decidingId === item.pendingActionId}
+                speechState={
+                  ttsSnapshot.activeId === item.id
+                  && (ttsSnapshot.status === 'loading' || ttsSnapshot.status === 'speaking')
+                    ? ttsSnapshot.status
+                    : 'idle'
+                }
                 onConfirm={(m) => void decide(m, true)}
                 onReject={(m) => void decide(m, false)}
                 onRetry={retry}
+                onSpeechToggle={toggleSpeech}
               />
             )}
             ListFooterComponent={sending ? <TypingIndicator /> : null}
@@ -405,6 +710,28 @@ export default function AIScreen() {
           </View>
         )}
 
+        {(listening || voiceHint) && (
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'center',
+              paddingHorizontal: 16,
+              paddingTop: 6,
+              backgroundColor: colors.surface,
+              borderTopWidth: 1,
+              borderTopColor: colors.border,
+            }}
+          >
+            {listening && (
+              <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: colors.danger, marginRight: 6 }} />
+            )}
+            <Text style={{ color: listening ? colors.textMuted : colors.danger, fontSize: 12 }}>
+              {listening ? 'Listening… tap the mic to stop' : voiceHint}
+            </Text>
+          </View>
+        )}
+
         <View
           style={{
             flexDirection: 'row',
@@ -413,7 +740,7 @@ export default function AIScreen() {
             paddingTop: 8,
             paddingBottom: Math.max(insets.bottom, 10),
             backgroundColor: colors.surface,
-            borderTopWidth: 1,
+            borderTopWidth: listening || voiceHint ? 0 : 1,
             borderTopColor: colors.border,
           }}
         >
@@ -441,6 +768,23 @@ export default function AIScreen() {
               fontSize: 15,
             }}
           />
+          <TouchableOpacity
+            onPress={() => void toggleVoice()}
+            disabled={restoring}
+            accessibilityRole="button"
+            accessibilityLabel={listening ? 'Stop listening' : 'Dictate message'}
+            style={{
+              width: 44,
+              height: 44,
+              borderRadius: 22,
+              alignItems: 'center',
+              justifyContent: 'center',
+              marginRight: 8,
+              backgroundColor: listening ? colors.danger : colors.primarySoft,
+            }}
+          >
+            <Ionicons name={listening ? 'stop' : 'mic-outline'} size={22} color={listening ? '#fff' : colors.primary} />
+          </TouchableOpacity>
           <TouchableOpacity
             onPress={() => void send(input)}
             disabled={!canSend}
@@ -471,6 +815,7 @@ export default function AIScreen() {
         onNewChat={() => void newChat()}
         onRetry={() => void loadHistory()}
       />
+
     </View>
   );
 }

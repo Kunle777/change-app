@@ -2,11 +2,25 @@ from datetime import datetime
 from uuid import UUID
 
 from pydantic import BaseModel, Field
+from typing import Literal
 
 class ChatRequest(BaseModel):
     message: str
     conversation_id: UUID | None = None
     idempotency_key: UUID | None = None
+
+
+class GeminiTtsRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    language_mode: Literal["english", "pidgin", "follow-me"] = "english"
+
+
+class GeminiTtsResponse(BaseModel):
+    audio_base64: str
+    model: str
+    voice: str
+    locale: str
+    duration_ms: int
 
 
 class SuggestedAction(BaseModel):
@@ -34,6 +48,10 @@ class ChatResponse(BaseModel):
     pending_action_kind: str | None = None
     resolved_action_id: str | None = None
     resolved_action_status: str | None = None
+    resolved_task_id: str | None = None
+    resolved_title: str | None = None
+    resolved_reminder_time: str | None = None
+    resolved_priority_reminder: bool | None = None
     idempotent_replay: bool = Field(default=False, exclude=True)
     memory_sources: list[MemorySource] = Field(default_factory=list)
 

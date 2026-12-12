@@ -10,6 +10,7 @@ import AIScreen from '../screens/AIScreen';
 import BrainDumpScreen from '../screens/BrainDumpScreen';
 import ProfileScreen from '../screens/ProfileScreen';
 import NotificationSettingsScreen from '../screens/NotificationSettingsScreen';
+import VoiceSettingsScreen from '../screens/VoiceSettingsScreen';
 import CheckInSettingsScreen from '../screens/CheckInSettingsScreen';
 import SecurityPrivacyScreen from '../screens/SecurityPrivacyScreen';
 import HelpSupportScreen from '../screens/HelpSupportScreen';
@@ -40,6 +41,7 @@ export type RootStackParamList = {
   MainTabs: undefined;
   Profile: undefined;
   NotificationSettings: undefined;
+  VoiceSettings: undefined;
   CheckInSettings: undefined;
   SecurityPrivacy: undefined;
   DeleteAccount: undefined;
@@ -140,6 +142,7 @@ export default function AppNavigator() {
       <Stack.Screen name="WinLog" component={WinLogScreen} />
       <Stack.Screen name="Profile" component={ProfileScreen} />
       <Stack.Screen name="NotificationSettings" component={NotificationSettingsScreen} />
+      <Stack.Screen name="VoiceSettings" component={VoiceSettingsScreen} />
       <Stack.Screen name="CheckInSettings" component={CheckInSettingsScreen} />
       <Stack.Screen name="SecurityPrivacy" component={SecurityPrivacyScreen} />
       <Stack.Screen name="DeleteAccount" component={DeleteAccountScreen} />
