@@ -20,6 +20,7 @@ from app.tasks.schemas import TaskResponse
 from app.ai import service as ai_service
 from app.braindump.detector import looks_like_possible_task
 from app.memory.policy import ai_processing_allowed
+from app.ai.errors import AIRequestError, classify_ai_failure
 from app.ai.freshness_service import effective_timezone_name
 from app.users.security import limiter
 
@@ -83,8 +84,18 @@ async def parse_dump_route(dump_id: uuid.UUID, request: Request, db=Depends(get_
                 db, dump_id, current_user.id,
                 effective_timezone_name(current_user),
             )
+    except (AIRequestError, HTTPException):
+        raise
     except ValueError as error:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(error)) from error
+    except Exception as error:
+        failure = classify_ai_failure(error)
+        logger.error(
+            "Dump parse failed category=%s request_id=%s",
+            failure.code,
+            request.state.request_id,
+        )
+        raise AIRequestError(failure, request.state.request_id) from error
     if result is None:
         try:
             await ai_service.refund_usage(db, current_user.id)

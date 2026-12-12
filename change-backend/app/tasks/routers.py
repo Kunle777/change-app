@@ -1,3 +1,4 @@
+import logging
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
@@ -21,6 +22,7 @@ from app.tasks.references import opaque_task_reference, resolve_task_reference
 from app.ai.safe_text import redact_internal_identifiers
 from app.tasks.task_event_service import log_task_event
 from app.ai import service as ai_service
+from app.ai.errors import AIRequestError, classify_ai_failure
 from app.tasks.voice_parse import parse_voice_task
 from app.memory.policy import ai_processing_allowed
 from app.ai.freshness_service import effective_timezone_name
@@ -29,6 +31,8 @@ from pydantic import BaseModel, Field
 from datetime import date, datetime
 from typing import Literal, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/api/tasks",
@@ -97,8 +101,19 @@ async def parse_voice_task_route(
         )
     if not await ai_service.consume_usage(db, current_user.id):
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Daily AI limit reached")
-    async with ai_service.guarded_usage(db, current_user.id):
-        result = await parse_voice_task(payload.transcript, payload.today)
+    try:
+        async with ai_service.guarded_usage(db, current_user.id):
+            result = await parse_voice_task(payload.transcript, payload.today)
+    except (AIRequestError, HTTPException):
+        raise
+    except Exception as error:
+        failure = classify_ai_failure(error)
+        logger.error(
+            "Voice parse failed category=%s request_id=%s",
+            failure.code,
+            request.state.request_id,
+        )
+        raise AIRequestError(failure, request.state.request_id) from error
     if isinstance(result.get("title"), str):
         result["title"] = redact_internal_identifiers(result["title"])
     return result
@@ -340,14 +355,25 @@ async def breakdown_task_route(
     if not await ai_service.consume_usage(db, current_user.id):
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Daily AI limit reached")
 
-    async with ai_service.guarded_usage(db, current_user.id):
-        try:
-            steps = await service.breakdown_task(
-                db, task_id, current_user.id,
-                effective_timezone_name(current_user),
-            )
-        except ValueError as e:
-            raise HTTPException(status_code=404, detail=str(e))
+    try:
+        async with ai_service.guarded_usage(db, current_user.id):
+            try:
+                steps = await service.breakdown_task(
+                    db, task_id, current_user.id,
+                    effective_timezone_name(current_user),
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=404, detail=str(e))
+    except (AIRequestError, HTTPException):
+        raise
+    except Exception as error:
+        failure = classify_ai_failure(error)
+        logger.error(
+            "Task breakdown failed category=%s request_id=%s",
+            failure.code,
+            request.state.request_id,
+        )
+        raise AIRequestError(failure, request.state.request_id) from error
 
     return steps
 

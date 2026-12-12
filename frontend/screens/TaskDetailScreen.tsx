@@ -103,8 +103,13 @@ export default function TaskDetailScreen({ route, navigation }: any) {
       const result = await breakdownTask(taskId);
       const list = Array.isArray(result) ? result : result.steps ?? [];
       setSteps(list.map((s: any) => ({ title: typeof s === 'string' ? s : s.title })));
-    } catch (err) {
-      Alert.alert("Couldn't break this task down.", 'Please try again.');
+    } catch (err: any) {
+      // Breakdowns create nothing until steps are explicitly added, so
+      // retrying is always safe; the task itself is untouched by failure.
+      Alert.alert("Couldn't break this task down.", err?.message ?? 'Please try again.', [
+        { text: 'Try again', onPress: handleBreakdown },
+        { text: 'Cancel', style: 'cancel' },
+      ]);
     } finally {
       setBreakdownLoading(false);
     }

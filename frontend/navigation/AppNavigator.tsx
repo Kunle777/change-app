@@ -107,6 +107,7 @@ function MainTabs() {
 }
 
 export default function AppNavigator() {
+  const colors = useColors();
   return (
     <Stack.Navigator screenOptions={{ headerShown: false }}>
       <Stack.Screen name="Login" component={LoginScreen} />
@@ -126,7 +127,16 @@ export default function AppNavigator() {
         name="ChangePassword"
         component={ChangePasswordScreen}
       />
-      <Stack.Screen name="MainTabs" component={MainTabs} />
+      <Stack.Screen
+        name="MainTabs"
+        component={MainTabs}
+        // Paints the layer directly behind the tab scenes. The tab scene
+        // container and stack content container are both transparent, so on
+        // Android the white Activity window showed through during lazy tab
+        // mounts and detach/reattach frames. This changes only those gaps;
+        // every painted screen already uses this same color.
+        options={{ contentStyle: { backgroundColor: colors.background } }}
+      />
       <Stack.Screen name="WinLog" component={WinLogScreen} />
       <Stack.Screen name="Profile" component={ProfileScreen} />
       <Stack.Screen name="NotificationSettings" component={NotificationSettingsScreen} />

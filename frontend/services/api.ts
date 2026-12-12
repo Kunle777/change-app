@@ -11,6 +11,29 @@ if (!baseURL && __DEV__) {
 
 export const API_BASE_URL = baseURL;
 
+/**
+ * fetch with a hard timeout. Plain fetch hangs indefinitely on a stalled
+ * connection; AI endpoints get 60s to match the server's provider budget.
+ */
+export async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 60000,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (error: any) {
+    if (error?.name === 'AbortError') {
+      throw new Error('Elvyn took too long to respond. Please try again.');
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export const api = axios.create({
   baseURL,
   timeout: 10000,

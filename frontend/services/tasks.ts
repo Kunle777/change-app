@@ -1,6 +1,8 @@
 import { api } from './api';
-import { API_BASE_URL } from './api';
+import { API_BASE_URL, fetchWithTimeout } from './api';
 import { getAuthHeader } from './supabase';
+
+const AI_UNAVAILABLE = "Elvyn's AI is temporarily unavailable. Please try again shortly.";
 import { cancelTaskReminder, scheduleTaskReminder } from './notifications';
 import { removeTaskFromCalendar } from './calendarSync';
 import { localTimeZone } from '../utils/localDate';
@@ -95,11 +97,23 @@ export async function getTaskById(taskId: string) {
 export async function breakdownTask(taskId: string) {
   const headers = await getAuthHeader();
   try {
-    const response = await api.post(`/api/tasks/${taskId}/breakdown`, {}, { headers });
+    const response = await api.post(
+      `/api/tasks/${taskId}/breakdown`,
+      {},
+      { headers, timeout: 60000 },
+    );
     return response.data;
   } catch (error: any) {
     if (error?.response?.status === 403) {
       throw new Error('AI processing is off. Turn it on in Security & Privacy to break down tasks.');
+    }
+    const code = error?.response?.data?.code;
+    // Breakdowns create nothing server-side, so retrying this is always safe.
+    if (error?.response?.status === 503 || code === 'provider_outage' || code === 'provider_overload') {
+      throw new Error(AI_UNAVAILABLE);
+    }
+    if (error?.code === 'ECONNABORTED') {
+      throw new Error('Elvyn took too long to respond. Please try again.');
     }
     throw error;
   }
@@ -201,13 +215,16 @@ export type VoiceTaskParse = {
 export async function parseVoiceTask(transcript: string): Promise<VoiceTaskParse> {
   const now = new Date();
   const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-  const response = await fetch(`${API_BASE_URL}/api/tasks/parse-voice`, {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/api/tasks/parse-voice`, {
     method: 'POST',
     headers: await getAuthHeader(),
     body: JSON.stringify({ transcript, today }),
   });
   if (response.status === 403) {
     throw new Error('AI processing is off. Turn it on in Security & Privacy to use voice parsing.');
+  }
+  if (response.status === 503) {
+    throw new Error(AI_UNAVAILABLE);
   }
   if (!response.ok) throw new Error("Couldn't understand that. Please try again.");
   return response.json();

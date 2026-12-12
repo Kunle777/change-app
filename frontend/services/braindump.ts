@@ -1,18 +1,21 @@
 import { getAuthHeader } from './supabase';
-import { API_BASE_URL } from './api';
+import { API_BASE_URL, fetchWithTimeout } from './api';
 import type { BrainDump, ParsedTaskSuggestion } from '../types/brainDump';
 import type { Task } from '../types/task';
 export type { ParsedTaskSuggestion } from '../types/brainDump';
 
 async function requestJson(path: string, init?: RequestInit) {
   const headers = await getAuthHeader();
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const response = await fetchWithTimeout(`${API_BASE_URL}${path}`, {
     ...init,
     headers: { ...headers, ...init?.headers },
   });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    throw new Error(body?.detail ?? 'Brain dump request failed');
+    if (response.status === 503) {
+      throw new Error(body?.message ?? "Elvyn's AI is temporarily unavailable. Please try again shortly.");
+    }
+    throw new Error(body?.message ?? body?.detail ?? 'Brain dump request failed');
   }
   return response.json();
 }
