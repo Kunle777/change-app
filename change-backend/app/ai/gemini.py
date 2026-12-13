@@ -1,3 +1,4 @@
+import asyncio
 import os
 import re
 import logging
@@ -26,7 +27,9 @@ from app.ai.context_budget import (
 
 
 _client: genai.Client | None = None
+_client_loop: asyncio.AbstractEventLoop | None = None
 _tts_http_client: httpx.AsyncClient | None = None
+_tts_http_client_loop: asyncio.AbstractEventLoop | None = None
 logger = logging.getLogger(__name__)
 GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts"
 GEMINI_TTS_VOICE = "Kore"
@@ -58,9 +61,23 @@ class GeminiTtsError(Exception):
         self.status_code = status_code
 
 
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
 def _tts_client() -> httpx.AsyncClient:
-    global _tts_http_client
-    if _tts_http_client is None:
+    global _tts_http_client, _tts_http_client_loop
+    loop = _running_loop()
+    if _tts_http_client is None or (
+        loop is not None and _tts_http_client_loop is not loop
+    ):
+        # Never reuse an async transport across event loops: pooled
+        # connections belong to the loop that opened them, and reusing
+        # them from another loop raises "Event loop is closed". The API
+        # process keeps one loop, so it keeps one client as before.
         _tts_http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(
                 GEMINI_TTS_TIMEOUT_SECONDS,
@@ -70,14 +87,16 @@ def _tts_client() -> httpx.AsyncClient:
             ),
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
         )
+        _tts_http_client_loop = loop
     return _tts_http_client
 
 
 async def close_tts_http_client() -> None:
-    global _tts_http_client
+    global _tts_http_client, _tts_http_client_loop
     if _tts_http_client is not None:
         client = _tts_http_client
         _tts_http_client = None
+        _tts_http_client_loop = None
         await client.aclose()
 
 
@@ -649,14 +668,35 @@ TASK_TOOLS = types.Tool(
 
 
 def get_client() -> genai.Client:
-    """Lazily create a single reused Gemini client instead of one per call."""
-    global _client
-    if _client is None:
+    """Lazily create a Gemini client, reused within one event loop.
+
+    The SDK caches its async HTTP transport on the client, so a client
+    created under one loop must never serve another: Celery runs each
+    task in its own asyncio.run() loop, and reusing the first task's
+    transport raises "Event loop is closed". The API process runs a
+    single long-lived loop, so it keeps reusing one client exactly as
+    before. Sync-only callers (no running loop) share the cached
+    client because the sync transport is not loop-bound.
+    """
+    global _client, _client_loop
+    loop = _running_loop()
+    if _client is None or (loop is not None and _client_loop is not loop):
+        if _client is not None:
+            # Drop the stale client before building its replacement. Its
+            # async connections belonged to a dead loop and cannot be
+            # closed from here; close() only releases the loop-free sync
+            # transport. Per-process task execution is sequential, so
+            # nothing else can be using it.
+            try:
+                _client.close()
+            except Exception:
+                logger.debug("Stale Gemini client close failed", exc_info=True)
         api_key = os.environ["GEMINI_API_KEY"]
         _client = genai.Client(
             api_key=api_key,
             http_options=types.HttpOptions(timeout=GEMINI_REQUEST_TIMEOUT_MS),
         )
+        _client_loop = loop
     return _client
 
 

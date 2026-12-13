@@ -1,10 +1,7 @@
-# app/memory/__init__.py   (empty file)
+# Canonical embedding configuration lives in app.memory.config; this
+# re-export exists only so `app.memory.EMBEDDING_MODEL` cannot drift
+# from it. Do not define a second lookup here: config honours both
+# EMBEDDING_MODEL and GEMINI_EMBEDDING_MODEL environment variables.
+from app.memory.config import EMBEDDING_DIM, EMBEDDING_MODEL
 
-# app/memory/config.py
-import os
-
-# Model name comes from the environment. It must stay pinned once vectors exist.
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "gemini-embedding-2")
-
-# Dimension is a SCHEMA decision (it sizes the column), so it is a constant, not an env var.
-EMBEDDING_DIM = 768
+__all__ = ["EMBEDDING_DIM", "EMBEDDING_MODEL"]
