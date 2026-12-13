@@ -17,6 +17,11 @@ jest.mock('../preferences', () => ({
 import { createAudioPlayer } from 'expo-audio';
 import { Platform } from 'react-native';
 import { GeminiTtsService } from './geminiTtsService';
+import {
+  GEMINI_TTS_PLAYBACK_INTERRUPTED_MESSAGE,
+  GEMINI_TTS_RATE_LIMITED_MESSAGE,
+  GEMINI_TTS_STREAM_FAILED_MESSAGE,
+} from './ttsFailure';
 import { TTS_SAMPLE_TEXT } from './sampleText';
 
 type PlayerStatus = { playing: boolean; didJustFinish: boolean; error: string | null };
@@ -194,6 +199,86 @@ describe('GeminiTtsService', () => {
     expect(mockPlayer.release).toHaveBeenCalled();
     expect(service.getLastPlaybackMetrics()?.error).toBe('Playback interrupted.');
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports upstream rate limiting without creating a player or retrying', async () => {
+    setPlatform('android');
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify({
+      detail: 'Gemini voice is temporarily rate-limited. Please try again shortly.',
+    }), { status: 429 }));
+    const service = new GeminiTtsService();
+    const error = new Promise<string>((resolve) => {
+      service.onError(resolve);
+    });
+
+    service.speak(TTS_SAMPLE_TEXT);
+
+    await expect(error).resolves.toBe(GEMINI_TTS_RATE_LIMITED_MESSAGE);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(createAudioPlayer).not.toHaveBeenCalled();
+    expect(service.getLastPlaybackMetrics()?.error).toBe(GEMINI_TTS_RATE_LIMITED_MESSAGE);
+  });
+
+  it('distinguishes a stream that never started from an interrupted one', async () => {
+    setPlatform('android');
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify({
+      stream_path: '/api/ai/tts/stream/encrypted-ticket',
+      model: 'gemini-3.8-flash-lite-tts',
+      voice: 'Kore',
+    }), { status: 200 }));
+    mockPlayer.play.mockImplementation(() => {
+      mockStatusListener?.({ playing: false, didJustFinish: false, error: 'stream failed' });
+    });
+    const service = new GeminiTtsService();
+    const error = new Promise<string>((resolve) => {
+      service.onError(resolve);
+    });
+
+    service.speak(TTS_SAMPLE_TEXT);
+
+    await expect(error).resolves.toBe(GEMINI_TTS_STREAM_FAILED_MESSAGE);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports mid-playback interruption distinctly', async () => {
+    setPlatform('android');
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify({
+      stream_path: '/api/ai/tts/stream/encrypted-ticket',
+      model: 'gemini-3.8-flash-lite-tts',
+      voice: 'Kore',
+    }), { status: 200 }));
+    mockPlayer.play.mockImplementation(() => {
+      mockStatusListener?.({ playing: true, didJustFinish: false, error: null });
+      mockStatusListener?.({ playing: false, didJustFinish: false, error: 'connection reset' });
+    });
+    const service = new GeminiTtsService();
+    const error = new Promise<string>((resolve) => {
+      service.onError(resolve);
+    });
+
+    service.speak(TTS_SAMPLE_TEXT);
+
+    await expect(error).resolves.toBe(GEMINI_TTS_PLAYBACK_INTERRUPTED_MESSAGE);
+  });
+
+  it('surfaces rate limiting hinted by the native player error', async () => {
+    setPlatform('android');
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify({
+      stream_path: '/api/ai/tts/stream/encrypted-ticket',
+      model: 'gemini-3.8-flash-lite-tts',
+      voice: 'Kore',
+    }), { status: 200 }));
+    mockPlayer.play.mockImplementation(() => {
+      mockStatusListener?.({ playing: false, didJustFinish: false, error: 'Response code: 429' });
+    });
+    const service = new GeminiTtsService();
+    const error = new Promise<string>((resolve) => {
+      service.onError(resolve);
+    });
+
+    service.speak(TTS_SAMPLE_TEXT);
+
+    await expect(error).resolves.toBe(GEMINI_TTS_RATE_LIMITED_MESSAGE);
   });
 
   it('rejects a malformed stream ticket without creating a player', async () => {

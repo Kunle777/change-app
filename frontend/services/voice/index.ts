@@ -43,6 +43,8 @@ export { DictationSession, DICTATION_COLLECT_MS } from './dictationSession';
 export type { DictationCallbacks, DictationEvent } from './dictationSession';
 export { TranscriptAccumulator } from './transcriptAccumulator';
 export { friendlySpeechErrorMessage } from './speechErrors';
+export { describeTtsFailure } from './ttsFailure';
+export type { TtsFailureKind, TtsFailurePresentation } from './ttsFailure';
 
 let sharedSpeech: SpeechService | null = null;
 let sharedTts: TtsController | null = null;

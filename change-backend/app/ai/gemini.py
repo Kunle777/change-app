@@ -236,6 +236,11 @@ async def generate_tts_audio(text: str, language_mode: str) -> dict:
             response.status_code,
             _redacted_tts_error_body(response, api_key, text),
         )
+        if response.status_code == 429:
+            raise GeminiTtsError(
+                "Gemini voice is temporarily rate-limited. Please try again shortly.",
+                429,
+            )
         raise GeminiTtsError("Gemini TTS could not generate audio.", 502)
 
     try:
@@ -390,6 +395,11 @@ async def stream_tts_audio_pcm(
                     response.status_code,
                     _redacted_tts_error_body(response, api_key, text),
                 )
+                if response.status_code == 429:
+                    raise GeminiTtsError(
+                        "Gemini voice is temporarily rate-limited. Please try again shortly.",
+                        429,
+                    )
                 raise GeminiTtsError("Gemini TTS could not generate audio.", 502)
 
             data_lines: list[str] = []
@@ -399,6 +409,13 @@ async def stream_tts_audio_pcm(
                         continue
                     event_data = "\n".join(data_lines)
                     data_lines.clear()
+                    if event_data.strip() == "[DONE]":
+                        # Terminal sentinel of the Interactions SSE stream
+                        # (paired with `event: done`). A healthy stream has
+                        # already set `completed` via interaction.completed;
+                        # if not, the end-of-stream check below still fails
+                        # closed as incomplete audio.
+                        break
                     try:
                         event = json.loads(event_data)
                     except (TypeError, ValueError) as error:

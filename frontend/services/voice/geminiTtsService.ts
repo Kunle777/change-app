@@ -21,6 +21,13 @@ import {
   noteTtsTimingError,
 } from './ttsLatency';
 import { diagnosticErrorName, voiceDiagnostic } from './voiceDiagnostics';
+import {
+  GEMINI_TTS_PLAYBACK_INTERRUPTED_MESSAGE,
+  GEMINI_TTS_RATE_LIMITED_MESSAGE,
+  GEMINI_TTS_START_TIMEOUT_MESSAGE,
+  GEMINI_TTS_STREAM_FAILED_MESSAGE,
+  isUpstreamRateLimitHint,
+} from './ttsFailure';
 
 const REQUEST_TIMEOUT_MS = 40000;
 const PLAYBACK_START_TIMEOUT_MS = 40000;
@@ -203,6 +210,11 @@ export class GeminiTtsService implements TextToSpeechService {
           status: response.status,
           detailLength: typeof detail === 'string' ? detail.length : 0,
         });
+        // Single-shot request: never retry here. A 429 is temporary
+        // upstream quota exhaustion, not a broken provider.
+        if (response.status === 429) {
+          throw new Error(GEMINI_TTS_RATE_LIMITED_MESSAGE);
+        }
         throw new Error(
           typeof detail === 'string'
             ? detail
@@ -290,7 +302,7 @@ export class GeminiTtsService implements TextToSpeechService {
         voiceDiagnostic('tts.gemini.player.start_timeout', {
           timeoutMs: PLAYBACK_START_TIMEOUT_MS,
         });
-        finish(new Error('Gemini audio could not start playing. Try Device Voice instead.'));
+        finish(new Error(GEMINI_TTS_START_TIMEOUT_MESSAGE));
       }, PLAYBACK_START_TIMEOUT_MS);
       const subscription = player.addListener('playbackStatusUpdate', (status) => {
         if (settled || sequence !== this.sequence) {
@@ -301,7 +313,19 @@ export class GeminiTtsService implements TextToSpeechService {
           voiceDiagnostic('tts.gemini.player.error', {
             errorLength: status.error.length,
           });
-          finish(new Error('Gemini audio playback failed. Try Device Voice instead.'));
+          // The native player cannot report HTTP status, so a failed
+          // stream (including an upstream 429 served with an error body)
+          // arrives as an opaque player error. Distinguish "never
+          // started" from "interrupted mid-playback" by whether audio
+          // began, and surface a rate-limit hint when the player
+          // message carries the upstream status.
+          if (isUpstreamRateLimitHint(status.error)) {
+            finish(new Error(GEMINI_TTS_RATE_LIMITED_MESSAGE));
+          } else if (startedAt === null) {
+            finish(new Error(GEMINI_TTS_STREAM_FAILED_MESSAGE));
+          } else {
+            finish(new Error(GEMINI_TTS_PLAYBACK_INTERRUPTED_MESSAGE));
+          }
           return;
         }
         if (status.playing && startedAt === null) {

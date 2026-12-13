@@ -29,6 +29,7 @@ import { getAutoSpeak, getSpokenLanguage } from '../services/preferences';
 import { cancelTaskReminder, rescheduleTaskReminder } from '../services/notifications';
 import {
   DictationSession,
+  describeTtsFailure,
   friendlySpeechErrorMessage,
   getSelectedTtsProvider,
   getSpeechService,
@@ -209,9 +210,10 @@ export default function AIScreen() {
       if (!focusRef.current || !activeId) return;
       void getSelectedTtsProvider().then((provider) => {
         if (provider !== 'gemini') return;
+        const failure = describeTtsFailure(message);
         Alert.alert(
-          'Gemini TTS is unavailable',
-          message || 'You can switch back to Device Voice. Your selected provider will not change unless you choose.',
+          failure.title,
+          failure.body,
           [
             { text: 'Keep Gemini', style: 'cancel' },
             {

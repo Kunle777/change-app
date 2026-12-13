@@ -673,5 +673,84 @@ class GeminiTtsRoutePrivacyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(upstream_cancelled.is_set())
 
 
+class GeminiTtsStreamTerminatorTests(unittest.IsolatedAsyncioTestCase):
+    """The Interactions SSE stream ends with `event: done` / `data: [DONE]`.
+
+    Regression coverage for the production failure where the terminal
+    sentinel was fed to json.loads, aborting healthy streams after the
+    first audio had already played.
+    """
+
+    def _stream_client(self, lines, status_code=200):
+        client = FakeHttpClient()
+        client.stream_response = FakeStreamingResponse(lines, status_code)
+        return client
+
+    async def _run_stream(self, client):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "server-only-test-key"}):
+            with patch.object(gemini.httpx, "AsyncClient", return_value=client):
+                return [
+                    chunk
+                    async for chunk in gemini.stream_tts_audio_pcm(
+                        "Synthetic sample.", "english"
+                    )
+                ]
+
+    async def test_full_event_sequence_with_done_terminator_completes_cleanly(self):
+        audio = GeminiTtsStreamingTests.audio_event
+        lines = GeminiTtsStreamingTests.sse_lines(
+            {"event_type": "interaction.created", "interaction": {"id": "itc_1"}},
+            {"event_type": "interaction.status_update", "status": "in_progress"},
+            {"event_type": "step.start", "step": {"type": "model_output"}},
+            audio(b"\x01\x02"),
+            {"event_type": "step.delta", "delta": {"type": "text", "text": "hi"}},
+            audio(b"\x03\x04"),
+            {"event_type": "step.stop"},
+            {
+                "event_type": "interaction.completed",
+                "interaction": {"status": "completed"},
+            },
+        )
+        lines += ["event: done", "data: [DONE]", ""]
+        chunks = await self._run_stream(self._stream_client(lines))
+        self.assertEqual(b"".join(chunks), b"\x01\x02\x03\x04")
+
+    async def test_done_terminator_without_completion_still_fails_closed(self):
+        audio = GeminiTtsStreamingTests.audio_event
+        lines = GeminiTtsStreamingTests.sse_lines(audio(b"\x01\x02"))
+        lines += ["data: [DONE]", ""]
+        with self.assertRaises(gemini.GeminiTtsError) as raised:
+            await self._run_stream(self._stream_client(lines))
+        self.assertIn("incomplete audio", str(raised.exception).lower())
+
+    async def test_non_json_payload_other_than_done_still_rejected(self):
+        audio = GeminiTtsStreamingTests.audio_event
+        lines = GeminiTtsStreamingTests.sse_lines(audio(b"\x01\x02"))
+        lines += ["data: <html>proxy error</html>", ""]
+        with self.assertRaises(gemini.GeminiTtsError) as raised:
+            await self._run_stream(self._stream_client(lines))
+        self.assertIn("invalid streaming event", str(raised.exception).lower())
+
+    async def test_stream_upstream_429_preserves_rate_limit_status(self):
+        client = self._stream_client([], status_code=429)
+        with self.assertRaises(gemini.GeminiTtsError) as raised:
+            await self._run_stream(client)
+        self.assertEqual(raised.exception.status_code, 429)
+        self.assertIn("rate-limited", str(raised.exception).lower())
+
+    async def test_nonstream_upstream_429_preserves_rate_limit_status(self):
+        response = FakeResponse(
+            {"error": {"message": "Quota exceeded.", "code": 429}},
+            status_code=429,
+        )
+        client = FakeHttpClient(response=response)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "server-only-test-key"}):
+            with patch.object(gemini.httpx, "AsyncClient", return_value=client):
+                with self.assertRaises(gemini.GeminiTtsError) as raised:
+                    await gemini.generate_tts_audio("Synthetic sample.", "english")
+        self.assertEqual(raised.exception.status_code, 429)
+        self.assertIn("rate-limited", str(raised.exception).lower())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,7 @@ import {
 } from '../services/preferences';
 import { formatAutoSpeakTiming } from '../services/voice/ttsLatency';
 import {
+  describeTtsFailure,
   getSpeechService,
   getSelectedTtsProvider,
   getTtsController,
@@ -107,6 +108,9 @@ export default function VoiceSettingsScreen({ navigation }: Props) {
         setSampleProvider(null);
         if (snapshot.status === 'error') {
           const message = snapshot.error ?? 'Speech playback failed.';
+          const failure = testedProvider === 'gemini'
+            ? describeTtsFailure(snapshot.error)
+            : null;
           const actions = testedProvider === 'gemini'
             ? [
                 { text: 'Keep Gemini', style: 'cancel' as const },
@@ -116,7 +120,7 @@ export default function VoiceSettingsScreen({ navigation }: Props) {
                 },
               ]
             : [{ text: 'OK' }];
-          Alert.alert("Couldn't play the sample", message, actions);
+          Alert.alert(failure?.title ?? "Couldn't play the sample", failure?.body ?? message, actions);
         }
       });
       return () => {

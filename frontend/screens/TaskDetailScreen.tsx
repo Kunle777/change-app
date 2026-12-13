@@ -6,7 +6,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { Task } from '../types/task';
 import RescheduleSheet from '../components/tasks/RescheduleSheet';
 import VoiceCaptureButton from '../components/VoiceCaptureButton';
-import { getSelectedTtsProvider, getTtsController, selectTtsProvider } from '../services/voice';
+import { describeTtsFailure, getSelectedTtsProvider, getTtsController, selectTtsProvider } from '../services/voice';
 import { getTaskById, breakdownTask, stopTaskSeries, editTaskSeries, type SeriesEditScope } from '../services/tasks';
 import { suggestionToPrefill } from '../utils/taskPrefill';
 import { completeTask, notNowTask, rescheduleTask } from '../services/tasks';
@@ -63,9 +63,10 @@ export default function TaskDetailScreen({ route, navigation }: any) {
       if (activeId !== BREAKDOWN_SPEECH_ID) return;
       void getSelectedTtsProvider().then((provider) => {
         if (provider !== 'gemini') return;
+        const failure = describeTtsFailure(message);
         Alert.alert(
-          'Gemini TTS is unavailable',
-          message || 'Switch to Device Voice to try reading these steps again.',
+          failure.title,
+          failure.body,
           [
             { text: 'Keep Gemini', style: 'cancel' },
             {

@@ -67,6 +67,10 @@ class FakeTtsService implements TextToSpeechService {
     this.errorListeners.add(listener);
     return () => this.errorListeners.delete(listener);
   }
+
+  emitError(message: string): void {
+    this.errorListeners.forEach((listener) => listener(message));
+  }
 }
 
 describe('ProviderTtsService', () => {
@@ -88,6 +92,27 @@ describe('ProviderTtsService', () => {
 
     expect(device.calls).toEqual([]);
     expect(gemini.calls).toEqual(['speak:A reply.']);
+  });
+
+  it('preserves the Gemini selection after a playback failure ("Keep Gemini")', async () => {
+    const device = new FakeTtsService('device');
+    const gemini = new FakeTtsService('gemini');
+    const service = new ProviderTtsService(device, gemini);
+    await service.selectProvider('gemini');
+    mockStorage.setItem.mockClear();
+
+    const error = new Promise<string>((resolve) => {
+      service.onError(resolve);
+    });
+    service.speak('A reply.');
+    await Promise.resolve();
+    gemini.emitError('Gemini voice is temporarily rate-limited.');
+
+    await expect(error).resolves.toContain('rate-limited');
+    // Dismissing the error ("Keep Gemini") writes nothing: selection stays.
+    await expect(service.getProvider()).resolves.toBe('gemini');
+    expect(mockStorage.setItem).not.toHaveBeenCalled();
+    expect(mockStore.get('settings_tts_provider')).toBe(JSON.stringify('gemini'));
   });
 
   it('uses a test-only provider override without changing the saved selection', async () => {
