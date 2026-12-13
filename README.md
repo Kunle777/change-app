@@ -1,231 +1,253 @@
-# PROJECT REPORT
+# Elvyn — Make Progress Personal
 
-# Elvyn
+Elvyn is a personal productivity and AI coaching companion for Android. It combines task management, frictionless Brain Dump capture, mood-aware check-ins, an activity streak, conversational memory, and a task-grounded AI coach with voice responses — built around one principle: **calm over crowded, action over administration, no shame.**
 
-*A Personal Productivity & AI Coaching Companion App*
+Elvyn is currently a personal daily driver distributed as an internal Android preview. It is not published to any app store.
 
-**Prepared by AbdulRazaq**
-IT Operator, DataGuard NG · Founder, KunleTech
+*Built by AbdulRazaq (KunleTech).*
 
-September 2026 — Revision 5 (Post–Phase 5 / Phase 6 In Progress)
+## Download ELVYN for Android
 
-*"Make Progress Personal."*
+Try the latest Android preview build.
 
----
+[**Download ELVYN Android Preview APK**](https://expo.dev/accounts/kunlex/projects/change/builds/2d0285f9-3e72-4f90-9310-6b164ddd25e5)
 
-## 1. Executive Summary
+Scan the QR code to access the build:
 
-Elvyn (originally built and shipped internally under the working name "Change") is a personal mobile application designed and built by AbdulRazaq to address four recurring problems in daily life: forgetfulness, procrastination, and disorganization. It is architected as a full-stack solo software project — a genuine production system, not a prototype — and simultaneously serves as a deliberate vehicle for deepening real-world skills in backend engineering, mobile development, and applied artificial intelligence.
+<p align="center">
+  <img src="docs/images/elvyn-android-preview-qr.png" alt="QR code linking to the ELVYN Android preview build on Expo" width="220" />
+  <br />
+  <em>Scan to access the ELVYN Android preview build.</em>
+</p>
 
-Elvyn combines four core pillars: task and reminder management; Brain Dump capture; mood-aware check-ins; and a task-grounded AI coaching layer.
+> The preview APK talks to the hosted Railway backend. No local server is needed to try it.
 
-The product was renamed from "Change" to "Elvyn" mid-build once it became clear the original name was tied to the founder's personal motivation rather than a name that would generalize to other users. The rename came with a full brand identity: a folded-ribbon "E" mark, an indigo/amber/emerald color system, and a small two-state illustrated mascot used to give the AI coaching layer a consistent, non-childish visual personality.
+## Product overview
 
-As of this revision, **Phases 1 through 5 are complete**, and **Phase 6 (Retrieval-Augmented Generation and behavioral intelligence) is in its foundational stage**, with the first durable behavioral-event logging system built and pending final verification against a live database.
+Elvyn addresses four recurring problems: forgetting commitments, never checking in with yourself, procrastinating on hard tasks, and disorganized capture. Its core capabilities:
 
----
+- **Tasks** — full CRUD with typed priority/status, due dates, reminders, recurrence, snooze ("Not now"), reschedule, soft-delete cancel, and user-initiated AI breakdown ("Make it easier"). Unscheduled tasks are first-class citizens, not leftovers.
+- **Brain Dump** — instant, always-free capture. Saving never calls AI; a deterministic check flags possible tasks, and conversion is an explicit parse → review → convert flow that preserves the original.
+- **Check-ins** — optional morning/evening mood (1–5), goals, and reflection. Never mandatory, never faked.
+- **Activity streak** — consecutive days of genuine activity in the user's own timezone. A broken streak is neutral information, not punishment.
+- **AI coach** — a scoped personal coach grounded in the user's own tasks and progress, with intent-based context retrieval and structured responses rendered natively.
+- **Conversational memory** — consented, retrievable memory built from conversations, Brain Dumps, and check-ins (see [AI, memory and voice](#ai-memory-and-voice)).
+- **Voice** — speech recognition for capture and server-side Gemini TTS (Kore voice) with automatic speaking for assistant replies.
 
-## 2. Product Identity
+Higher-risk capabilities (AI-driven task mutation, self-updating personality profiles, premium tiers, publishing) are deliberately deferred and not described here as shipped.
 
-| | |
-|---|---|
-| **Product name** | Elvyn |
-| **Tagline** | "Make Progress Personal." |
-| **Founder / brand identity** | KunleTech |
-| **Legal entity** | K.T Labs Ltd |
-| **Platform (current)** | Android (React Native / Expo); iOS deliberately out of scope until real demand or resourcing exists |
-| **Market** | General productivity and AI-coaching audience |
+## Technology stack and architecture
 
-**Visual identity:**
-
-| Token | Hex | Use |
+| Layer | Technology | Responsibility |
 |---|---|---|
-| Indigo (Primary) | `#4F46E5` | Primary actions, brand accent |
-| Deep Purple | `#312E81` | Deep brand shade, gradients |
-| Amber (Accent) | `#F59E0B` | Highlights, mascot accents, milestones |
-| Emerald (Success) | `#10B981` | Completion states, positive confirmation |
-| Soft White (Background) | `#F8FAFC` | Light mode background |
-| Near Black (Text) | `#111827` | Primary text, light mode |
+| Mobile app | React Native + Expo SDK 57, TypeScript | All screens, navigation, local notifications, audio playback |
+| API | FastAPI (async Python) | REST endpoints, auth, AI orchestration, TTS streaming |
+| Database | Supabase PostgreSQL 17 + pgvector | Relational data, RLS enforcement, vector search |
+| ORM / migrations | SQLAlchemy 2.0 async + Alembic | Models, transactions, schema versions |
+| Auth | Supabase Auth | Identity; API verifies Supabase JWTs (ES256/JWKS) |
+| Background jobs | Celery + Upstash Redis (`rediss://`) | Reminders, recurrence, outbox delivery, memory indexing |
+| AI | Google Gemini (server-side only) | Chat, embeddings, TTS — keys never ship in the client |
+| Hosting | Railway | API, Worker, and Beat services |
+| Mobile builds | Expo EAS | Preview APK builds (`preview` profile) |
 
-The mascot is a small, gender-neutral, non-human, non-robotic illustrated creature (indigo body, amber accents) rendered as scalable vector assets, currently implemented in two emotional states (`neutral`, `supportive`) via a single reusable `<ElvynMascot variant size />` component. A fuller, streak-driven visual evolution system (progressively more expressive states tied to consistency milestones) is designed conceptually but deliberately not built, pending real usage data on whether it adds value.
+Elvyn is a **modular monolith**, not microservices: one FastAPI app with domain modules (`app/users/`, `app/tasks/`, `app/braindump/`, `app/checkins/`, `app/ai/`, `app/memory/`, `app/wins/`), each owning models, services, and routers. The Expo app talks to the API over HTTPS with a Supabase JWT; the API talks to PostgreSQL (restricted role) and Redis; Celery workers share the same codebase and database.
 
----
+```text
+Android app (Expo) ──HTTPS/JWT──▶ FastAPI API ──SQL──▶ Supabase PostgreSQL
+        │                              │  ▲                  ▲
+        │                         enqueue  │ poll             │
+        │                              ▼  │                  │
+        └───────── Expo push ◀── Celery Worker ◀── Celery Beat
+                                    (Redis broker)
+```
 
-## 3. Problem Statement & Motivation
+See [Backend deployment](#backend-deployment-railway) for the live services.
 
-The motivation for Elvyn is personal in origin, generalized deliberately during the rename. Four patterns motivated the build:
+## Backend deployment (Railway)
 
-| Problem | How Elvyn addresses it |
-|---|---|
-| Forgetting tasks and commitments | Reminders with per-task priority-interruption control; local, offline-reliable delivery |
-| Lack of self check-in | Lightweight, optional morning/evening mood check-ins, never mandatory |
-| Procrastination | AI-assisted task breakdown ("Make it easier"), always user-initiated, never automatic |
-| Disorganization | Frictionless capture (Brain Dump) separated cleanly from structured task management |
+Production API base URL:
 
-A further, explicit design principle carried through the entire build: **calm over crowded, action over administration, evidence over assumption, no shame.** Concretely, this means the product never labels a user's behavior (e.g. it will never store or surface a judgment like "procrastinator"), never auto-executes AI-suggested actions without confirmation, and treats a missed task or broken streak as neutral information rather than a failure state.
+```text
+https://elvyn-api-production.up.railway.app
+```
 
----
+Three persistent Railway services (all run from `change-backend/`):
 
-## 4. Technical Architecture
-
-### 4.1 Technology Stack
-
-| Layer | Technology |
-|---|---|
-| Frontend | React Native (Expo) + TypeScript |
-| Backend | FastAPI (Python, async) |
-| Database | PostgreSQL via Supabase |
-| ORM & Migrations | SQLAlchemy 2.0 (async) + Alembic |
-| Authentication | Supabase Auth (migrated from a custom JWT implementation in Phase 2) |
-| Background jobs | Celery + Redis (Upstash) |
-| AI | Google Gemini, via a server-side structured-output wrapper |
-| Push notifications | Expo local notifications (primary, offline-capable) + Firebase Cloud Messaging (server-originated fallback only) |
-| Icon/vector assets | `react-native-svg` |
-| Calendar UI | `react-native-calendars` |
-| Voice input | `expo-speech-recognition` |
-| Voice output | Provider-independent TTS service: Expo Speech or server-side Gemini TTS (`expo-audio` playback) |
-
-### 4.2 Backend Domain Structure
-
-The backend follows a domain-based folder structure (`app/users/`, `app/tasks/`, `app/braindump/`, `app/ai/`, etc.), each owning its own models, service logic, and router — a decision made in Phase 1 and validated repeatedly since, including surviving the Phase 2 authentication migration with zero changes required to downstream routes.
-
-### 4.3 Security Model
-
-- All authentication is handled by Supabase Auth; FastAPI verifies Supabase-issued JWTs.
-- Row Level Security is enabled on Supabase as defense-in-depth, verified directly against the live project.
-- Every data-owning query is filtered by `user_id`, not merely by record ID — UUID unguessability is treated as an implementation detail, never as authorization.
-- The Gemini API key is server-side only and never shipped in the client application.
-- Gemini TTS uses the existing explicit AI-processing consent gate; its sample action sends only fixed synthetic text.
-- The AI layer cannot access financial account data or execute financial operations.
-- AI-invoked actions (once function-calling ships in a later phase) will always be executed by FastAPI after independent ownership and authorization checks — the model itself is never granted direct database access.
-
----
-
-## 5. Data Model (Current, as of Phase 6 Day 1)
-
-### 5.1 Core Tables
-
-| Table | Purpose |
-|---|---|
-| `users` | Identity, country/entitlement linkage, notification/appearance preferences, and activity-streak fields |
-| `tasks` | Task records — typed priority/status, soft-delete (`is_deleted`/`deleted_at`), per-task `priority_reminder`, recurrence linkage (`series_id`, `occurrence_date`), Brain Dump provenance (`source_brain_dump_id`) |
-| `task_series` | Recurring-task rule definitions (frequency, interval, days of week, end conditions) |
-| `task_events` | Append-only behavioral event log (`created`, `completed`, `not_now`, `rescheduled`, `cancelled`, `overdue`, `deadline_changed`, `reminder_scheduled`, `reminder_opened`) with JSONB metadata |
-| `task_event_outbox` | Durable delivery buffer ensuring a failed event write never blocks or breaks the task action it observes |
-| `brain_dumps` | Raw captured thoughts — `content`, `source` (text/voice), `is_converted` |
-| `checkins` | Morning/evening mood (1–5 scale), optional goal, goal status, optional reflection |
-| `wins` | Lightweight freeform positive-moment log (legacy, superseded in relevance by the activity-streak system) |
-| `ai_usage_logs` | Per-user daily AI request quota tracking |
-| `ai_interactions` | Logged AI exchanges — intent, context size, token counts, tool usage, outcome |
-| `feature_entitlements` | Server-enforced per-user AI, Brain Dump, and premium feature flags |
-
-### 5.2 Notable Schema Decisions
-
-- **Soft deletion, not hard deletion**, is the standing pattern for tasks and (eventually) other user-generated content — supports recoverability and preserves behavioral history.
-- **`event_type` on `task_events` is a validated Python enum backed by a plain `VARCHAR`**, not a native Postgres enum — a deliberate tradeoff favoring cheap extensibility (new event types never require a schema migration) over database-level value constraints, consistent with the existing precedent on `tasks.recurrence`.
-- A live schema audit conducted mid-Phase-5 caught and corrected several instances of documentation/reality drift: an `ai_interactions` table referenced in documentation but never actually created; dead columns left over from a reversed KYC/BVN approach; a superseded account-level DND toggle; an unused `avatar_url` column. All were resolved via a single cleanup migration.
-
----
-
-## 6. Feature Breakdown
-
-### 6.1 Home
-
-The Home screen is deliberately restrained: a greeting with a rotating, context-aware ELVYN prompt (courage/motivation in the morning, mood-aware in the evening once a check-in exists); a compact progress indicator; a Brain Dump quick-capture entry point; a lightweight 3-option mood check-in card; a compact calendar link; and today's task list. Explicitly excluded: a dashboard-style grid of every feature, a permanently visible mascot, and a duplicate calendar widget.
-
-### 6.2 Tasks
-
-Full CRUD, typed priority/status, and a deliberately precise action vocabulary distinguishing five genuinely different user intents:
-
-| Action | Meaning | Effect |
+| Service | Responsibility | Start command |
 |---|---|---|
-| **Not now** | "I still intend to do this, just not right now" | Reminder time shifts forward; task stays active |
-| **Reschedule** | "Change the actual planned time" | `due_date`/`reminder_time` genuinely updated |
-| **Cancel** | "Remove from my active list" | Soft-deleted, recoverable |
-| **Edit** | Update details | Same task ID, same history |
-| **Complete** | Done | Status updated, retained in history, never hard-deleted |
+| API | REST API, auth, AI, TTS streaming | `uvicorn main:app --host 0.0.0.0 --port $PORT` |
+| Worker | Reminders, recurrence, outbox delivery, memory indexing | `celery -A celery_app.celery_app worker --loglevel=INFO --concurrency=2 --queues=celery` |
+| Beat | Periodic schedule publishing | `celery -A celery_app.celery_app beat --loglevel=INFO` |
 
-AI-assisted task breakdown ("Make it easier") is available from Task Detail, strictly user-initiated, and never auto-creates subtasks without explicit confirmation of which suggested steps to add.
+Health endpoints: `GET /health` (unauthenticated liveness, `{"status":"ok"}`), plus authenticated `GET /health/ready` and `GET /health/db`. API docs (`/docs`, `/openapi.json`) are disabled when `APP_ENV` is `production`, `staging`, or `hosted`.
 
-### 6.3 Recurring Tasks
+Beat schedules (defined in `celery_app.py`): recurring-task generation hourly, overdue-event recording and outbox delivery every minute, memory-index sweep every 15 minutes. **Run exactly one Beat instance** — duplicate schedulers enqueue duplicate jobs.
 
-A task-series model (`task_series` + linked task occurrences) generates a rolling window of future occurrences via a scheduled background job, with database-level uniqueness constraints preventing duplicate generation under concurrent or retried execution. Editing a recurring task supports three distinct scopes — this occurrence only, this and all future occurrences, or the entire series — reflecting that these are meaningfully different user intents, not one generic "edit" action.
+> No secrets are documented here. See [Environment variables](#environment-variables) for names and purposes only.
 
-### 6.4 Calendar
+## Android development and builds
 
-A dedicated (non-tab) screen presenting the same task records as Home, filtered by date, with month-level presence indicators. Deliberately not a separate data model — Calendar is a view, not a second source of truth.
+**Local development** (from `frontend/`):
 
-### 6.5 Brain Dump
+```bash
+npm install
+npm start
+```
 
-The capture-first philosophy is enforced structurally, not just in copy: saving a thought is always instant and free of any AI cost. A lightweight, fully deterministic (non-AI) pattern check flags a dump as a possible task; the user must explicitly request conversion before Gemini is ever called. Conversion is a genuine two-step confirmation flow (parse → user reviews and selects which of potentially several suggested tasks to keep → convert), never silent, and the original dump is always preserved with a provenance link to any task it produced. Retried conversions are idempotent — they cannot produce duplicate tasks.
+Local builds read the API URL from `frontend/.env` (`EXPO_PUBLIC_API_URL`), which points at a LAN dev server (for example `http://<your-lan-ip>:8000`). Run the backend with `uvicorn main:app --host 0.0.0.0 --port 8000` from `change-backend/` so a physical device on the same network can reach it.
 
-### 6.6 Check-Ins
+**Preview APK** (from `frontend/`):
 
-A single record type serves both morning and evening check-ins, distinguished by a `type` field rather than separate tables. Mood is stored as an integer (1–5); the interface exposes a fast 3-option version on Home and the full 5-option scale on a dedicated Check-in screen, which also carries evening-only goal status and optional reflection. A submission always produces a real record — the interface never fakes a completed check-in merely to dismiss a prompt.
+```bash
+eas build --platform android --profile preview
+```
 
-### 6.7 Activity Streak
+The `preview` profile (`frontend/eas.json`) produces an installable APK (`buildType: apk`, internal distribution) with `EXPO_PUBLIC_API_URL=https://elvyn-api-production.up.railway.app` baked in at build time — no local server needed. Install the APK from the Expo build page (see [Download ELVYN for Android](#download-elvyn-for-android)); Android will ask to allow installs from the browser.
 
-Independent of check-ins and the legacy Win Log, the streak system tracks consecutive days of genuine app activity, recorded once per user-local calendar day (a device timezone is stored to make this correct across travel). A broken streak resets the current count but preserves the historical longest streak, and is treated as neutral information in the interface, never as a punitive signal.
+**Changing the API URL safely:** the single canonical source for builds is the profile `env` in `frontend/eas.json`, which overrides dashboard environments and `frontend/.env` at build time. Edit that one value; never hardcode URLs in screens or services, and keep `frontend/.env` on the LAN address for local development. The app refuses insecure (`http://`) URLs in preview/production builds and surfaces a configuration error instead of silently misbehaving.
 
-### 6.8 Notifications
+**Native requirements:** this is an Expo managed project — EAS runs prebuild from config, so there is no checked-in `android/` project to edit. Audio playback needs no manifest permission; microphone access for voice capture is added automatically by the speech-recognition plugin. Android builds require `frontend/google-services.json` (present in the repo) for the configured Firebase plugins.
 
-Local, offline-capable scheduled notifications (via Expo) are the primary reminder-delivery mechanism; Firebase Cloud Messaging is reserved strictly for server-originated events and, as a fallback, checks whether a local reminder has already been confirmed scheduled before sending, to prevent duplicate alerts. A per-task **Priority Reminder** flag — replacing an earlier account-wide "Strict/Normal" DND toggle — lets a user mark individual reminders as needing stronger, OS-supported interruption behavior, framed honestly as "harder to miss when supported by your device" rather than a guaranteed DND override. There is no escalation or re-notification mechanism; an unanswered reminder is simply logged as behavioral signal, never chased.
+## AI, memory and voice
 
-### 6.9 AI Coaching Layer (Phase 5 foundation)
+**Conversational memory.** With explicit consent (`personal_memory_enabled`), conversations, Brain Dumps, and check-ins are chunked, embedded, and stored in `memory_chunks` for retrieval-augmented chat. Retrieval filters by user and by the configured embedding model, so vectors from different models are never mixed in one result set. Disabling memory or AI processing stops indexing and retrieval; account deletion purges memory rows.
 
-The current AI screen is a scoped personal coach, not a general-purpose chatbot. An empty-state screen offers suggested prompts oriented around the user's own tasks and progress; a lightweight intent classifier determines what ELVYN-owned data is actually relevant to a given message, so only that data — never a user's entire history — is included in the prompt sent to Gemini. Responses are returned as structured JSON and rendered natively by the client, rather than the model generating free-text descriptions of interface elements. The system is deliberately **single-turn** in this phase: no persistent conversation history exists yet, and no AI-driven task creation, editing, or deletion is exposed — both are explicitly reserved for Phase 6, once genuine behavioral data exists to ground them in.
+**Behavioural and reflective intelligence.** Task actions append to `task_events` via a transactional outbox (`task_event_outbox`), drained every minute by Celery — a failed event write never blocks the task action. The AI layer reads task context and memory snippets scoped to the current intent; it never receives a user's entire history, cannot touch financial data, and model-suggested actions always require user confirmation.
 
-### 6.10 Appearance
+**Embeddings.** Model resolves from `EMBEDDING_MODEL`, then `GEMINI_EMBEDDING_MODEL`, defaulting to `gemini-embedding-2`. Production currently runs `gemini-embedding-001` at a fixed 768 dimensions (`EMBEDDING_DIM`, matching the `vector(768)` column). A 15-minute sweep automatically re-embeds chunks stamped with an older model (50 per pass), so model changes migrate without manual purges.
 
-A theme mechanism (System/Light/Dark, persisted locally) exists and is applied to Home, Task Detail, Brain Dump, and core task components; a full visual retrofit of every remaining screen is intentionally deferred as a separate visual-polish pass, not yet scheduled.
+**Voice.** Assistant replies use server-side Gemini TTS, model `gemini-3.8-flash-lite-tts`, voice **Kore**. There is no device-TTS fallback and no second provider. Native clients fetch a short-lived encrypted stream ticket (`POST /api/ai/tts/stream-ticket`, consent- and rate-limit-gated) and play the progressive WAV stream (`GET /api/ai/tts/stream/{ticket}`) via `expo-audio`; web keeps the JSON/WAV endpoint (`POST /api/ai/tts`). TTS requests enforce authentication and AI-processing consent, and user text never appears in stream URLs.
 
----
+**Speaking defaults.** Automatic speaking is **on by default** for new installs and can be turned off in settings; an explicit opt-out is persisted and always honoured. Text chat is unaffected by voice settings, and hands-free continuous conversation is deferred (not implemented).
 
-## 7. Development Roadmap & Phase History
+**Honest limitation:** progressive TTS streaming is implemented and covered by backend and client unit tests, but **had not been verified on a physical Android device** at the time of writing — unit tests cannot prove Media3 plays the progressive stream correctly. Device verification is tracked as the next testing milestone.
 
-| Phase | Focus | Status |
+## Security and privacy
+
+- **Authentication:** Supabase Auth issues JWTs; the API verifies signatures via JWKS and binds every request to the token's user id. Protected routes return 401 without a valid token.
+- **Authorization:** every data query is scoped to the authenticated user; UUIDs are treated as unguessable, never as authorization. Task references exposed to clients are opaque owner-bound digests.
+- **Database:** the runtime uses the restricted `elvyn_app` role (no superuser, no RLS bypass); migrations use a separate owner connection. Row-Level Security is enabled and forced on user tables as defense-in-depth, verified against the live project.
+- **Honest boundary:** RLS constrains what a connected role can read, but it does **not** protect against a compromised backend, a leaked owner credential, or a leaked service key. Application-level ownership checks remain the primary enforcement.
+- **Consent:** AI processing (`ai_processing_enabled`) and personal memory (`personal_memory_enabled`) are separate explicit gates plus server-side entitlements; TTS and indexing refuse to run when consent is off.
+- **Deletion:** account deletion removes the profile and user data transactionally and writes a tamper-evident tombstone; deleted accounts receive `410 Gone`, never silent re-creation.
+- **Secrets:** Gemini keys, JWT secrets, and database passwords live only in backend environment configuration. The mobile app embeds only the public Supabase anon key and project URL, which are designed for client use.
+
+## Setup and operations
+
+Prerequisites: Python 3.12, Node.js 20+, a Supabase project, an Upstash Redis database, and a Gemini API key. All backend commands run from `change-backend/`; frontend commands from `frontend/`.
+
+**Backend:**
+
+```bash
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt   # Windows
+# .venv/bin/python -m pip install -r requirements.txt     # macOS/Linux
+```
+
+Create `change-backend/.env` (see variables below), then apply migrations and start the API:
+
+```bash
+alembic upgrade head
+uvicorn main:app --host 0.0.0.0 --port 8000
+```
+
+**Worker and Beat** (separate processes, after setting `REDIS_URL`):
+
+```bash
+celery -A celery_app.celery_app worker --loglevel=INFO --concurrency=2 --queues=celery
+celery -A celery_app.celery_app beat --loglevel=INFO
+```
+
+On local Windows development, add `--pool=solo` to the worker command (prefork is unsupported there); production uses the configured pool. Never run two Beat instances.
+
+**Frontend:**
+
+```bash
+npm install
+npm start        # Expo dev server
+npm test         # Jest suite
+npm run typecheck  # tsc --noEmit
+```
+
+**Backend tests:**
+
+```bash
+python -m pytest tests -q
+```
+
+PostgreSQL-backed tests deselect automatically without a live test database.
+
+**Android preview build:**
+
+```bash
+eas build --platform android --profile preview
+```
+
+Requires EAS authentication (`eas whoami`) and the linked Expo project id in `frontend/app.json`.
+
+### Environment variables
+
+Names and purposes only — never commit values.
+
+| Variable | Where | Purpose |
 |---|---|---|
-| 1 | FastAPI/Supabase foundation, JWT auth, React Native scaffold | Complete — auth later migrated to Supabase Auth |
-| 2 | Task CRUD, Celery-driven reminders, Brain Dump backend | Complete |
-| 3 | Check-ins, direct Gemini integration, habit/confidence log | Complete |
-| 3.5 | Debt-clearing sprint: local notifications, calendar UI, voice capture, EAS build pipeline | Complete |
-| 5a | Rebrand to Elvyn; Home/Check-in/Task/Calendar/Brain Dump/AI-screen rebuild; per-task Priority Reminder; dark-mode mechanism; voice task creation; notification reconciliation | **Complete**, confirmed on-device |
-| 5b | Full visual polish pass across all remaining screens | Deferred, unscheduled, non-blocking |
-| 6 | Behavioral event logging (`task_events`), recurring-task-series redesign, activity streak — foundational RAG groundwork | **In progress** — implemented, pending live-database verification |
-| 6 (cont.) | Conversational memory, deeper RAG retrieval, AI-driven task actions | Not yet started |
-| 7 | Vector RAG (pgvector/embeddings), text-to-speech, voice conversation | TTS provider comparison implemented (Device Voice + Gemini); not yet verified on-device. Vector RAG remains not started. |
-| 8 | Self-updating AI personality profile, premium tier, customer support, admin tooling, publish preparation | Not started |
+| `DATABASE_URL` | Backend | Restricted runtime PostgreSQL connection (`elvyn_app`) |
+| `SUPABASE_DB_URL` | Backend | Owner connection, used only by Alembic migrations |
+| `SUPABASE_URL` | Backend | Supabase project URL for JWKS verification |
+| `SUPABASE_JWT_SECRET` | Backend | HS256 fallback for local token verification |
+| `SUPABASE_SERVICE_ROLE_KEY` | Backend (optional) | Supabase Auth admin deletion on account removal |
+| `REDIS_URL` / `RATE_LIMIT_STORAGE_URI` | Backend | Upstash Redis broker (`rediss://`) and rate limiting |
+| `GEMINI_API_KEY` | Backend | Server-side Gemini access (chat, TTS, embeddings) |
+| `GEMINI_MODEL` | Backend | Chat/generation model name |
+| `EMBEDDING_MODEL` / `GEMINI_EMBEDDING_MODEL` | Backend | Embedding model (first set wins); 768-dim output |
+| `MEMORY_MIN_SIMILARITY` | Backend | Retrieval similarity threshold (default 0.55) |
+| `APP_ENV` | Backend | `production`/`staging`/`hosted` disables API docs |
+| `CORS_EXTRA_ORIGINS` | Backend | Extra allowed web origins (comma-separated; never `*`) |
+| `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT`, `DB_POOL_RECYCLE` | Backend | SQLAlchemy pool tuning (defaults 3/1/10s/300s) |
+| `EXPO_PUBLIC_API_URL` | Frontend | API base URL (build-time; `eas.json` for builds, `.env` for local dev) |
+| `EXPO_PUBLIC_APP_ENV` | Frontend | `development` / `preview` / `production` behavior switch |
+| `EXPO_PUBLIC_SUPABASE_URL`, `EXPO_PUBLIC_SUPABASE_ANON_KEY` | Frontend | Public Supabase client configuration |
 
----
+## Project structure
 
-## 8. Verification Status — Honest Account
+```text
+change-app/
+├── README.md                    # This file
+├── README_change.md             # Historical session notes (feature work log)
+├── README_CHANGES.md            # Historical session notes (older workspace state)
+├── docs/images/                 # README assets (Android preview QR code)
+├── change-backend/
+│   ├── main.py                  # FastAPI app, CORS, health routes, middleware
+│   ├── celery_app.py            # Celery app, broker config, Beat schedule
+│   ├── app/                     # Domain modules: users, tasks, braindump,
+│   │                            # checkins, ai, memory, wins (+ shared db/auth)
+│   ├── alembic/                 # Migrations (head via `alembic current`)
+│   ├── tests/                   # Backend test suite (pytest)
+│   ├── scripts/                 # Diagnostics (e.g. retrieval checks)
+│   └── docs/                    # Security assessments and verification reports
+└── frontend/
+    ├── app.json                 # Expo config (plugins, permissions, EAS project)
+    ├── eas.json                 # Build profiles (preview APK → Railway backend)
+    ├── screens/ services/ components/ navigation/ utils/ theme/
+    └── google-services.json     # Android Firebase config (required to build)
+```
 
-Consistent with a standing practice on this project of verifying claims against the real system rather than trusting documentation, the current state as of this revision is:
+## Troubleshooting
 
-- Phases 1 through 5a: **confirmed working on-device.**
-- TTS provider comparison: **implemented and unit-tested; not yet tested on the Redmi.** `expo-audio` requires a new native Android build before device playback can be verified.
-- Phase 6 Day 1 (behavioral event logging, the recurring-task-series redesign, the activity-streak system): **implemented and unit-tested against a mocked database session, but not yet verified against a live PostgreSQL instance.** No environment configuration currently exists to run the relevant migrations or confirm real data is written correctly. This is the single most important outstanding item before any further Phase 6 work is trusted as a foundation.
-- Several real bugs were caught specifically by comparing designed architecture against actual running code rather than assuming a prior description was still accurate — including a Brain Dump conversion flow that had silently reverted to an earlier single-task, auto-creating design, and a live-database schema audit that surfaced multiple pieces of dead or superseded schema.
+- **App shows an API configuration error on launch:** the build's `EXPO_PUBLIC_API_URL` is missing or insecure. Preview/production builds require an `https://` URL from the `eas.json` profile env; check it with `node -e "console.log(require('./eas.json').build.preview.env.EXPO_PUBLIC_API_URL)"`.
+- **Physical device can't reach local backend:** run uvicorn with `--host 0.0.0.0` and set `frontend/.env` to the machine's current LAN IP (it changes between networks).
+- **`/docs` visible on a hosted API:** `APP_ENV` is not set to `production`/`staging`/`hosted` on that service.
+- **Duplicate scheduled jobs:** more than one Beat instance is running — scale Beat to exactly one replica.
+- **Memory search returns nothing after a model change:** chunks stamped with the old model are excluded until the 15-minute sweep re-embeds them; check `embedding_model` distribution in `memory_chunks`.
+- **Celery `Event loop is closed`:** fixed by the loop-aware Gemini client lifecycle — ensure the worker runs code including that fix.
+- **`expo doctor` version-drift warnings:** pre-existing advisory findings (nested patch duplicates, Hermes/expo minor advisories); the preview APK builds with them, but align versions deliberately before release builds.
 
----
+## Further documentation
 
-## 9. Risks & Honest Constraints
+- `README_change.md` / `README_CHANGES.md` — historical working notes from earlier sessions. Useful context, but they describe past workspace states; this README is authoritative for current behavior.
+- `change-backend/docs/` — restricted-role security assessment, live verification reports, and migration notes.
+- `change-backend/docs/production-deployment.md` — service topology and operations reference.
 
-- Publishing Elvyn beyond a personal/trusted-circle audience introduces obligations (privacy policy, terms of service, eventual regulatory exposure) that do not apply at the current stage.
-- The project's greatest historical risk has never been technical difficulty but sustained follow-through and scope discipline — repeatedly, proposed architecture documents attempted to pull deferred future work (a full mascot evolution system, full conversational AI memory, AI-driven task mutation, a complete behavioral-event system) forward into the current phase before it was actually needed; each instance was caught and deliberately deferred rather than absorbed.
-- Formal independent security review has not occurred and is explicitly scheduled no earlier than Phase 8, ahead of any real external users or real money.
-- International regulatory questions (subscription billing via app-store in-app-purchase requirements, cross-border payment processor selection) have been researched but are explicitly time-boxed to be re-verified immediately before Phase 8 implementation, since the vendor landscape in that space is acknowledged to shift meaningfully within a single year.
+## Verification status
 
----
-
-## 10. Skills Development
-
-Beyond its function as a personal productivity tool, Elvyn has served as a deliberate vehicle for developing backend engineering (async FastAPI, SQLAlchemy, Alembic, authentication migration), background job orchestration (Celery, Redis, idempotent scheduled generation), mobile development (React Native, Expo, native module boundaries), applied AI engineering (prompt scoping, structured output, cost-aware context retrieval, tool-calling security boundaries), and systems-level product judgment — most visibly, the repeated, disciplined practice of catching and deferring scope creep rather than absorbing every proposed enhancement into the current build.
-
----
-
-## 11. Conclusion
-
-Elvyn has evolved from a personally-motivated productivity tool into a coherently architected, security-conscious application with a genuine and differentiated product thesis: an AI coaching layer grounded in a user's own real behavioral data rather than acting as an unrestricted general-purpose assistant, built on top of a task and capture system deliberately designed to reduce friction rather than add administrative overhead. Phases 1 through 5 represent a complete, daily-usable personal application; Phase 6 has begun laying the behavioral-data foundation that the product's stated differentiation — grounded, evidence-based AI guidance rather than generic productivity assistance — actually depends on. The project's continued success will be measured, as it always has been on this build, by whether claimed progress is verified against the real running system before it is trusted, and whether deferred scope stays deferred until its actual phase arrives.
-
-*Prepared by AbdulRazaq · KunleTech · September 2026 (Revision 5)*
+Honestly stated as of the latest preview build: backend (556 tests) and frontend (422 tests) suites pass; Railway API/Worker/Beat verified alive with read-only checks; the embedding fleet migrated to `gemini-embedding-001` via the automatic sweep. **Not yet done:** physical-device verification of progressive TTS playback, and dashboard confirmation that Railway runs the latest commit. Features above marked as deferred (hands-free conversation, premium tiers, publishing) are not implemented.
