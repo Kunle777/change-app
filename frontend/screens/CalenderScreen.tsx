@@ -6,6 +6,8 @@ import { Calendar, DateData } from 'react-native-calendars';
 import { Ionicons } from '@expo/vector-icons';
 import TaskRow from '../components/tasks/TaskRow';
 import TaskActionsHost from '../components/tasks/TaskActionsHost';
+import TopRefreshBar from '../components/ui/TopRefreshBar';
+import { createRefreshController, useRefreshActive } from '../utils/refreshController';
 import { getCalendarDates, getTasksByDate } from '../services/tasks';
 import { useTaskCompletion } from '../hooks/useTaskCompletion';
 import { useColors } from '../theme/colors';
@@ -63,10 +65,14 @@ export default function CalendarScreen({ navigation }: any) {
     }
   }, [selectedDate, filter]);
 
+  const refreshController = useMemo(() => createRefreshController(), []);
+  const refreshing = useRefreshActive(refreshController);
+
   const refresh = useCallback(() => {
-    void loadDots();
-    void loadTasks();
-  }, [loadDots, loadTasks]);
+    void refreshController.run(async () => {
+      await Promise.all([loadDots(), loadTasks()]);
+    });
+  }, [loadDots, loadTasks, refreshController]);
 
   useFocusEffect(
     useCallback(() => {
@@ -197,6 +203,7 @@ export default function CalendarScreen({ navigation }: any) {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.background }}>
+      <TopRefreshBar active={refreshing} />
       <FlatList
         data={incompleteTasks}
         keyExtractor={(task) => task.id}

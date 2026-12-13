@@ -47,6 +47,19 @@ class MemorySourceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(celery_app.conf.result_expires, 3600)
 
+    async def test_consent_recheck_qualifies_its_row_lock(self):
+        # PostgreSQL rejects a bare FOR SHARE on the nullable side of an
+        # outer join; the lock must name the users table explicitly.
+        response = Mock()
+        response.first.return_value = (True, True, True)
+        db = SimpleNamespace(execute=AsyncMock(return_value=response))
+
+        access = await indexer._lock_ai_allowed(db, uuid.uuid4())
+
+        self.assertTrue(access.allowed)
+        statement = db.execute.call_args.args[0]
+        self.assertIn("FOR SHARE OF U", str(statement).upper())
+
     def test_checkin_text_uses_user_fields_and_mood_label(self):
         text = check_in_texts(
             kind="evening",

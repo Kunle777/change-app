@@ -183,6 +183,10 @@ class GeminiTtsRoutePrivacyTests(unittest.IsolatedAsyncioTestCase):
             "ai_processing_allowed",
             new=AsyncMock(return_value=MemoryAccess(True, "ok")),
         ), patch.object(
+            routers,
+            "lock_ai_processing_access",
+            new=AsyncMock(return_value=MemoryAccess(True, "ok")),
+        ), patch.object(
             gemini, "generate_tts_audio", new=AsyncMock(return_value=expected)
         ) as generate:
             response = await routers.generate_tts_route(

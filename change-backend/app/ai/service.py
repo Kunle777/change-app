@@ -2,13 +2,16 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from uuid import UUID
 
+from fastapi import HTTPException, status
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,7 +19,7 @@ from app.checkins import service as checkin_service
 from app.ai.models import AIUsageLog
 from app.ai import gemini
 from app.ai.prompt_builder import build_system_prompt_for_user
-from app.ai.freshness_service import DEFAULT_TIMEZONE, resolve_user_timezone
+from app.ai.freshness_service import DEFAULT_TIMEZONE
 from app.ai.context_service import assemble_coaching_context, load_recent_turns
 from app.ai.schemas import ChatResponse, ConversationDetail, ConversationSummary, ConversationTurn
 
@@ -25,6 +28,7 @@ from app.ai import action_service, tool_executor
 from app.ai.errors import AIRequestError, classify_ai_failure
 from app.ai.safe_text import redact_internal_identifiers
 from app.memory.sources import CONVERSATION_SOURCE, is_indexable_user_message
+from app.memory.policy import lock_ai_processing_access
 from app.memory.tasks import enqueue_memory_source_index
 from app.users.models import User
 
@@ -67,11 +71,11 @@ _IDENTIFIER_REQUEST = re.compile(
 )
 _ACTION_SUCCESS_CLAIM = re.compile(
     r"\b(?:i (?:did|have|ve|just|already)|done|successfully|it's been|it has been)"
-    r"\b.{0,50}\b(created|added|scheduled|rescheduled|moved|changed|updated|cancelled|deleted)\b"
-    r"|\bi (?:created|added|scheduled|rescheduled|moved|changed|updated|cancelled|deleted)\b"
+    r"\b.{0,50}\b(created|added|scheduled|rescheduled|moved|changed|updated|cancelled|deleted|completed|finished)\b"
+    r"|\bi (?:created|added|scheduled|rescheduled|moved|changed|updated|cancelled|deleted|completed|finished)\b"
     r"|\b(?:the task|it)\s+(?:has been|was|is)\s+"
-    r"(?:created|added|scheduled|rescheduled|moved|changed|updated|cancelled|deleted)\b"
-    r"|\b(?:created|added|scheduled|rescheduled|moved|changed|updated|cancelled|deleted)"
+    r"(?:created|added|scheduled|rescheduled|moved|changed|updated|cancelled|deleted|completed|finished)\b"
+    r"|\b(?:created|added|scheduled|rescheduled|moved|changed|updated|cancelled|deleted|completed|finished)"
     r"\s+(?:the|your)\s+task\b",
     re.I,
 )
@@ -99,9 +103,9 @@ _PROPOSAL_RITUAL_CLAIM = re.compile(
 # structured function call is the only channel, so anything shaped like a
 # call — tool names, fenced payloads, mutation-key JSON, text-form calls —
 # must never reach chat, whether or not it parses.
-_TOOL_NAMES = ("create_task", "update_task", "delete_task", "select_task")
+_TOOL_NAMES = ("create_task", "update_task", "delete_task", "select_task", "complete_task")
 _TOOL_NAME_MENTION = re.compile(
-    r"\b(create_task|update_task|delete_task|select_task)\b", re.I
+    r"\b(create_task|update_task|delete_task|select_task|complete_task)\b", re.I
 )
 _MUTATION_KEY_JSON = re.compile(
     r'"(task_name|due_date|due_date_is_all_day|priority|task_id)"\s*:'
@@ -273,10 +277,21 @@ def _action_response(outcome: dict) -> str:
     task_reference = (
         f' "{sanitize_assistant_response(title)}"' if isinstance(title, str) else " the task"
     )
+    reminder_note = outcome.get("reminder_note")
+    reminder_suffix = ""
+    if reminder_note in ("default", "echo-default"):
+        reminder_suffix = " You'll get a reminder 30 minutes before the deadline."
+    elif reminder_note == "declined":
+        reminder_suffix = " No reminder was set, as you asked."
+    elif reminder_note == "too-close":
+        reminder_suffix = (
+            " The deadline is too close for a 30-minute heads-up, so no reminder was set."
+        )
     return {
-        "created": f"Done — I added{task_reference}.",
-        "updated": f"Done — I updated{task_reference}.",
+        "created": f"Done — I added{task_reference}.{reminder_suffix}",
+        "updated": f"Done — I updated{task_reference}.{reminder_suffix}",
         "cancelled": f"Done — I cancelled{task_reference}.",
+        "completed": f"Done — I marked{task_reference} as completed.",
         "rejected": "No problem. Nothing was changed.",
         "expired": "That confirmation expired. Ask me to prepare the task change again.",
         "stale": "That task changed after the proposal. Ask me to prepare a fresh change.",
@@ -569,23 +584,84 @@ def _idempotency_lock_id(user_id, idempotency_key) -> int:
     return int.from_bytes(digest[:8], "big", signed=True)
 
 
-async def acquire_idempotency_lock(db: AsyncSession, user_id, idempotency_key) -> None:
-    """Serialize concurrent chat requests sharing one idempotency key.
+_held_idempotency_lock: ContextVar[tuple[UUID, UUID, object] | None] = ContextVar(
+    "held_chat_idempotency_lock", default=None
+)
 
-    Session-scoped advisory lock keyed on (user, key): the second of two
-    racing requests waits here, then finds the first request's saved result
-    in the idempotency check and replays it instead of generating twice.
-    Session scope (not transaction scope) because handle_chat commits
-    mid-request; the caller must release via release_idempotency_lock.
-    """
+
+@asynccontextmanager
+async def idempotency_lock(
+    db: AsyncSession, user_id: UUID, idempotency_key: UUID | None
+):
+    """Hold a transaction-scoped lock on a dedicated connection across chat commits."""
+    if idempotency_key is None:
+        yield
+        return
+
+    bind = db.bind
+    if bind is None or not hasattr(bind, "connect"):
+        raise RuntimeError("Chat idempotency requires an async database engine")
+
+    key = (user_id, idempotency_key, bind)
+    if _held_idempotency_lock.get() == key:
+        yield
+        return
+
     lock_id = _idempotency_lock_id(user_id, idempotency_key)
-    await db.execute(text("SELECT pg_advisory_lock(:lock_id)"), {"lock_id": lock_id})
+    async with bind.connect() as connection:
+        acquired = False
+        token = None
 
+        async def release() -> None:
+            nonlocal acquired
+            if not acquired:
+                return
+            try:
+                if connection.in_transaction():
+                    await connection.rollback()
+            except BaseException:
+                try:
+                    await connection.invalidate()
+                finally:
+                    acquired = False
+                raise
+            acquired = False
 
-async def release_idempotency_lock(db: AsyncSession, user_id, idempotency_key) -> None:
-    """Release a lock acquired by acquire_idempotency_lock."""
-    lock_id = _idempotency_lock_id(user_id, idempotency_key)
-    await db.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": lock_id})
+        try:
+            try:
+                await connection.execute(
+                    text("SELECT pg_advisory_xact_lock(:lock_id)"),
+                    {"lock_id": lock_id},
+                )
+                acquired = True
+            except BaseException:
+                await connection.invalidate()
+                acquired = False
+                raise
+
+            token = _held_idempotency_lock.set(key)
+            try:
+                yield
+            except BaseException:
+                try:
+                    await release()
+                except Exception:
+                    logger.exception(
+                        "Chat idempotency lock release failed; lock connection invalidated"
+                    )
+                raise
+            else:
+                await release()
+        finally:
+            if token is not None:
+                _held_idempotency_lock.reset(token)
+            if acquired:
+                try:
+                    await release()
+                except Exception:
+                    logger.exception(
+                        "Chat idempotency lock cleanup failed; lock connection invalidated"
+                    )
 
 
 async def _find_idempotent_interaction(
@@ -724,6 +800,12 @@ async def generate_evening_summary(db: AsyncSession, user_id: UUID) -> str:
             "in the supplied check-in history."
         ),
     )
+    access = await lock_ai_processing_access(db, user_id)
+    if not access.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="AI features are turned off for this account",
+        )
     response = await asyncio.to_thread(
         gemini.generate_response,
         system_prompt,
@@ -820,8 +902,15 @@ async def list_conversations(db: AsyncSession, user_id: UUID) -> list[Conversati
 
 
 async def get_conversation(
-    db: AsyncSession, user_id: UUID, conversation_id: UUID
+    db: AsyncSession,
+    user_id: UUID,
+    conversation_id: UUID,
+    *,
+    limit: int = 30,
+    before_interaction_id: UUID | None = None,
 ) -> ConversationDetail | None:
+    if not 1 <= limit <= 100:
+        raise ValueError("Conversation page size must be between 1 and 100")
     result = await db.execute(
         select(Conversation).where(
             Conversation.id == conversation_id,
@@ -832,16 +921,52 @@ async def get_conversation(
     if conversation is None:
         return None
 
+    filters = [
+        AIInteraction.conversation_id == conversation_id,
+        AIInteraction.user_id == user_id,
+    ]
+    if before_interaction_id is not None:
+        cursor_result = await db.execute(
+            select(AIInteraction).where(
+                AIInteraction.id == before_interaction_id,
+                AIInteraction.conversation_id == conversation_id,
+                AIInteraction.user_id == user_id,
+            )
+        )
+        cursor = cursor_result.scalar_one_or_none()
+        if cursor is None:
+            return None
+        if cursor.created_at is None:
+            filters.extend(
+                [
+                    AIInteraction.created_at.is_(None),
+                    AIInteraction.id < cursor.id,
+                ]
+            )
+        else:
+            filters.append(
+                or_(
+                    AIInteraction.created_at < cursor.created_at,
+                    and_(
+                        AIInteraction.created_at == cursor.created_at,
+                        AIInteraction.id < cursor.id,
+                    ),
+                    AIInteraction.created_at.is_(None),
+                )
+            )
+
     interaction_result = await db.execute(
         select(AIInteraction)
-        .where(
-            AIInteraction.conversation_id == conversation_id,
-            AIInteraction.user_id == user_id,
+        .where(*filters)
+        .order_by(
+            AIInteraction.created_at.desc().nullslast(),
+            AIInteraction.id.desc(),
         )
-        .order_by(AIInteraction.created_at.desc())
-        .limit(100)
+        .limit(limit + 1)
     )
     interactions = list(interaction_result.scalars().all())
+    has_more = len(interactions) > limit
+    interactions = interactions[:limit]
     interactions.reverse()
     messages = [
         ConversationTurn(
@@ -869,6 +994,8 @@ async def get_conversation(
         title=conversation.title,
         updated_at=conversation.updated_at,
         messages=messages,
+        has_more=has_more,
+        next_cursor=messages[0].id if has_more and messages else None,
     )
 
 
@@ -885,29 +1012,12 @@ async def continue_conversation(
     return result.scalar_one_or_none()
 
 
-async def get_or_create_active_conversation(
+async def create_conversation(
     db: AsyncSession,
     user_id: UUID,
     first_message: str,
-    timezone_name: str | None = None,
 ) -> Conversation:
     now = datetime.now(timezone.utc)
-    user_timezone = await resolve_user_timezone(db, user_id, timezone_name)
-    result = await db.execute(
-        select(Conversation)
-        .where(Conversation.user_id == user_id)
-        .order_by(Conversation.updated_at.desc())
-        .limit(1)
-    )
-    conversation = result.scalar_one_or_none()
-    if (
-        conversation is not None
-        and conversation.updated_at.astimezone(user_timezone).date()
-        == now.astimezone(user_timezone).date()
-        and conversation.updated_at >= now - timedelta(hours=3)
-    ):
-        return conversation
-
     title = " ".join(first_message.split())[:120] or "New conversation"
     conversation = Conversation(user_id=user_id, title=title, updated_at=now)
     db.add(conversation)
@@ -928,16 +1038,10 @@ async def handle_chat(
         return await _handle_chat_inner(
             db, user, message, conversation_id, timezone_name, None, request_id
         )
-    await acquire_idempotency_lock(db, user.id, idempotency_key)
-    try:
+    async with idempotency_lock(db, user.id, idempotency_key):
         return await _handle_chat_inner(
             db, user, message, conversation_id, timezone_name, idempotency_key, request_id
         )
-    finally:
-        try:
-            await release_idempotency_lock(db, user.id, idempotency_key)
-        except Exception:
-            logger.exception("Idempotency lock release failed")
 
 
 async def _recover_text_action(
@@ -950,16 +1054,16 @@ async def _recover_text_action(
     """Stage ONE action leaked as model text, or None when unsafe.
 
     Recovery is stricter than a structured call: it always stages for
-    confirmation (never executes), never recovers destructive tools, and
-    respects the turn's allowed tool set. Validation, ownership, staging,
-    and ambiguity handling all run through handle_tool_call — there is no
-    second action system.
+    confirmation (never executes), never recovers destructive, selection,
+    or completion tools, and respects the turn's allowed tool set.
+    Validation, ownership, staging, and ambiguity handling all run through
+    handle_tool_call — there is no second action system.
     """
     parsed = _extract_text_action(text or "")
     if parsed is None:
         return None
     tool_name, arguments = parsed
-    if tool_name in ("delete_task", "select_task"):
+    if tool_name in ("delete_task", "select_task", "complete_task"):
         return None
     if coaching.allow_tools:
         if tool_name not in coaching.allowed_tool_names:
@@ -1012,9 +1116,7 @@ async def _handle_chat_inner(
             return await _response_for_saved_interaction(db, saved)
 
     if conversation_id is None:
-        conversation = await get_or_create_active_conversation(
-            db, user_id, message, timezone_name
-        )
+        conversation = await create_conversation(db, user_id, message)
     else:
         conversation = await continue_conversation(db, user_id, conversation_id)
         if conversation is None:
@@ -1197,6 +1299,10 @@ async def _handle_chat_inner(
         conversation_id=conversation.id,
         timezone_name=timezone_name,
         preloaded_turns=recent_turns,
+        conversation_summary=getattr(conversation, "context_summary", None),
+        summary_cursor_id=getattr(
+            conversation, "context_summary_through_interaction_id", None
+        ),
     )
     intent = coaching.intent
     status = "success"
@@ -1205,6 +1311,14 @@ async def _handle_chat_inner(
     pending_action_kind = None
     tool_used = False
     tool_name_used = None
+    model_input_tokens = None
+    model_output_tokens = None
+    access = await lock_ai_processing_access(db, user_id)
+    if not access.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="AI features are turned off for this account",
+        )
     try:
         generated = await asyncio.to_thread(
             gemini.generate_chat_response_with_tools,
@@ -1214,6 +1328,17 @@ async def _handle_chat_inner(
             allow_tools=coaching.allow_tools,
             allowed_tool_names=coaching.allowed_tool_names,
             context_payload=coaching.context_payload,
+        )
+        model_input_tokens = generated.get("input_tokens")
+        model_output_tokens = generated.get("output_tokens")
+        logger.info(
+            "chat model usage model=%s estimated_input_tokens=%d actual_input_tokens=%s "
+            "output_tokens=%s output_budget=%d",
+            os.getenv("GEMINI_MODEL", "not-configured"),
+            coaching.estimated_input_tokens,
+            model_input_tokens,
+            model_output_tokens,
+            gemini.MAX_OUTPUT_TOKENS,
         )
         tool_call = generated.get("tool_call")
         outcome = None
@@ -1263,7 +1388,7 @@ async def _handle_chat_inner(
                 final_message = _action_response(outcome)
             else:
                 status = outcome.get("status")
-                if status in {"created", "updated", "cancelled"}:
+                if status in {"created", "updated", "cancelled", "completed"}:
                     final_message = _action_response(outcome)
                 elif status == "error" and outcome.get("reason", "").startswith(
                     "update_task requires"
@@ -1297,6 +1422,8 @@ async def _handle_chat_inner(
         context_richness=coaching.freshness.tier.value,
         tool_used=tool_used,
         tool_name=tool_name_used,
+        input_tokens=model_input_tokens,
+        output_tokens=model_output_tokens,
         status=status,
         idempotency_key=idempotency_key,
     )

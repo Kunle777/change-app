@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { Text, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { supabase } from '../services/supabase';
+import { supabasePkce } from '../services/supabase';
+import { assertSecureRandom } from '../utils/secureRandom';
 import { RootStackParamList } from '../navigation/AppNavigator';
 import { useColors } from '../theme/colors';
 import AuthScreen from '../components/auth/AuthScreen';
@@ -36,10 +37,18 @@ export default function ForgotPasswordScreen({ navigation }: Props) {
       return;
     }
     setEmailError(null);
+    // Fail closed before requesting the link: without verified randomness
+    // the SDK would mint the PKCE verifier from Math.random().
+    try {
+      assertSecureRandom();
+    } catch (err) {
+      setFormError(friendlyAuthError(err));
+      return;
+    }
 
     setLoading(true);
     try {
-      const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
+      const { error } = await supabasePkce.auth.resetPasswordForEmail(email.trim(), {
         redirectTo: 'elvyn://reset-password',
       });
       if (error) {

@@ -18,23 +18,13 @@ load_dotenv(dotenv_path=backend_dir / ".env")
 # access to the values within the .ini file in use.
 config = context.config
 
-from app.database import get_migration_url as _get_migration_url
+from app.db_config import alembic_url_for_config, get_migration_url
 
-raw_db_url = _get_migration_url()
-
-# Alembic runs migrations synchronously — strip the async driver if present
-if "+asyncpg" in raw_db_url:
-    db_url = raw_db_url.replace("+asyncpg", "")
-elif "+psycopg" in raw_db_url:
-    db_url = raw_db_url.replace("+psycopg", "+psycopg2")
-else:
-    db_url = raw_db_url
-
-config.set_main_option("sqlalchemy.url", db_url)
+config.set_main_option("sqlalchemy.url", alembic_url_for_config(get_migration_url()))
 
 # 3. Import your Base registry and your explicit models
 # This forces Python to read your tables and register them on the metadata clipboard.
-from app.database import Base
+from app.db_base import Base
 from app.users.models import User, UserTier
 from app.tasks.models import Task, TaskEvent, TaskEventOutbox, TaskSeries  # noqa: F401
 from app.braindump.models import BrainDump

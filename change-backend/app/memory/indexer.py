@@ -1,7 +1,9 @@
 import logging
 import uuid
+from datetime import datetime, timezone
 
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, func, or_, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.models import AIInteraction
@@ -10,7 +12,7 @@ from app.checkins.models import CheckIn
 from app.memory.sources import CONVERSATION_SOURCE, DURABLE_USER_STATEMENT_SQL
 from app.memory.config import EMBEDDING_DIM, EMBEDDING_MODEL
 from app.memory.embedding import embed_texts
-from app.memory.models import MemoryChunk
+from app.memory.models import MemoryChunk, MemoryIndexAttempt
 from app.memory.policy import MemoryAccess, decide_memory, memory_access
 from app.memory.service import (
     content_hash,
@@ -35,7 +37,9 @@ async def _lock_ai_allowed(db: AsyncSession, user_id: uuid.UUID) -> MemoryAccess
                 "SELECT u.personal_memory_enabled, fe.ai_enabled, u.ai_processing_enabled "
                 "FROM users u "
                 "LEFT JOIN feature_entitlements fe ON fe.user_id = u.id "
-                "WHERE u.id = :user_id FOR SHARE"
+                # OF u: PostgreSQL rejects a bare FOR SHARE on the nullable
+                # side of an outer join; lock only the users row we own.
+                "WHERE u.id = :user_id FOR SHARE OF u"
             ),
             {"user_id": user_id},
         )
@@ -118,19 +122,19 @@ async def index_source(
     ]
 
     if to_embed:
-        vectors = await embed_texts(
-            [content for _, content in to_embed],
-            task_type="RETRIEVAL_DOCUMENT",
-        )
-        if len(vectors) != len(to_embed):
-            raise ValueError("Embedding response count did not match pending memory chunks")
-
         locked = await _lock_ai_allowed(db, user_id)
         if not locked.allowed:
             if locked.reason != "consent_off":
                 await _delete_user_chunks(db, user_id)
             await db.commit()
             return 0
+
+        vectors = await embed_texts(
+            [content for _, content in to_embed],
+            task_type="RETRIEVAL_DOCUMENT",
+        )
+        if len(vectors) != len(to_embed):
+            raise ValueError("Embedding response count did not match pending memory chunks")
 
         current = await load_source(
             db,
@@ -214,8 +218,24 @@ async def delete_orphans(db: AsyncSession) -> int:
             """
         )
     )
+    attempts_result = await db.execute(
+        text(
+            """
+            DELETE FROM memory_index_attempts a
+            WHERE (a.source_type = 'brain_dump' AND NOT EXISTS
+                     (SELECT 1 FROM brain_dumps b
+                      WHERE b.id = a.source_id AND b.user_id = a.user_id))
+               OR (a.source_type = 'check_in' AND NOT EXISTS
+                     (SELECT 1 FROM checkins c
+                      WHERE c.id = a.source_id AND c.user_id = a.user_id))
+               OR (a.source_type = 'conversation_user' AND NOT EXISTS
+                     (SELECT 1 FROM ai_interactions i
+                      WHERE i.id = a.source_id AND i.user_id = a.user_id))
+            """
+        )
+    )
     await db.commit()
-    return result.rowcount or 0
+    return (result.rowcount or 0) + (attempts_result.rowcount or 0)
 
 
 async def delete_chunks_without_permission(db: AsyncSession) -> int:
@@ -231,8 +251,56 @@ async def delete_chunks_without_permission(db: AsyncSession) -> int:
             """
         )
     )
+    attempts_result = await db.execute(
+        text(
+            """
+            DELETE FROM memory_index_attempts ma
+            WHERE NOT EXISTS (
+                SELECT 1 FROM users u
+                LEFT JOIN feature_entitlements fe ON fe.user_id = u.id
+                WHERE u.id = ma.user_id
+                  AND u.personal_memory_enabled IS TRUE
+                  AND COALESCE(fe.ai_enabled, TRUE) IS TRUE
+            )
+            """
+        )
+    )
     await db.commit()
-    return result.rowcount or 0
+    return (result.rowcount or 0) + (attempts_result.rowcount or 0)
+
+
+async def _record_index_attempts(
+    db: AsyncSession,
+    work: list[tuple[str, uuid.UUID, uuid.UUID]],
+) -> None:
+    if not work:
+        return
+    attempted_at = datetime.now(timezone.utc)
+    statement = pg_insert(MemoryIndexAttempt).values(
+        [
+            {
+                "source_type": source_type,
+                "source_id": source_id,
+                "user_id": user_id,
+                "last_attempted_at": attempted_at,
+                "attempts": 1,
+                "last_error": None,
+            }
+            for source_type, source_id, user_id in work
+        ]
+    )
+    await db.execute(
+        statement.on_conflict_do_update(
+            index_elements=["source_type", "source_id"],
+            set_={
+                "user_id": statement.excluded.user_id,
+                "last_attempted_at": attempted_at,
+                "attempts": MemoryIndexAttempt.attempts + 1,
+                "last_error": None,
+            },
+        )
+    )
+    await db.commit()
 
 
 async def reembed_stale_model_chunks(
@@ -243,14 +311,14 @@ async def reembed_stale_model_chunks(
     rows = (
         await db.execute(
             text(
-                "SELECT mc.id, mc.content FROM memory_chunks mc "
+                "SELECT mc.id, mc.content, mc.user_id FROM memory_chunks mc "
                 "JOIN users u ON u.id = mc.user_id "
                 "LEFT JOIN feature_entitlements fe ON fe.user_id = mc.user_id "
                 "WHERE mc.embedding_model <> :model "
                 "AND u.personal_memory_enabled IS TRUE "
                 "AND COALESCE(fe.ai_enabled, TRUE) IS TRUE "
                 "AND u.ai_processing_enabled IS TRUE "
-                "ORDER BY mc.created_at LIMIT :limit"
+                "ORDER BY mc.created_at LIMIT :limit FOR SHARE OF u"
             ),
             {"model": EMBEDDING_MODEL, "limit": limit},
         )
@@ -305,11 +373,17 @@ async def sweep_memory_index(
         MemoryChunk.user_id == BrainDump.user_id,
         MemoryChunk.chunk_index == 0,
     )
+    dump_attempt = and_(
+        MemoryIndexAttempt.source_type == "brain_dump",
+        MemoryIndexAttempt.source_id == BrainDump.id,
+        MemoryIndexAttempt.user_id == BrainDump.user_id,
+    )
     dumps = (
         await db.execute(
             select(BrainDump.id, BrainDump.user_id)
             .select_from(BrainDump)
             .outerjoin(MemoryChunk, first_dump)
+            .outerjoin(MemoryIndexAttempt, dump_attempt)
             .where(
                 or_(
                     func.length(func.trim(BrainDump.content)) > 0,
@@ -323,7 +397,11 @@ async def sweep_memory_index(
                     < text("now() - interval '15 minutes'"),
                 ),
             )
-            .order_by(BrainDump.created_at.desc())
+            .order_by(
+                MemoryIndexAttempt.last_attempted_at.asc().nullsfirst(),
+                MemoryChunk.created_at.asc().nullsfirst(),
+                BrainDump.created_at.asc(),
+            )
             .limit(limit)
         )
     ).all()
@@ -334,6 +412,11 @@ async def sweep_memory_index(
         MemoryChunk.user_id == CheckIn.user_id,
         MemoryChunk.chunk_index == 0,
     )
+    check_in_attempt = and_(
+        MemoryIndexAttempt.source_type == "check_in",
+        MemoryIndexAttempt.source_id == CheckIn.id,
+        MemoryIndexAttempt.user_id == CheckIn.user_id,
+    )
     has_check_in_text = or_(
         func.length(func.trim(func.coalesce(CheckIn.goal_today, ""))) > 0,
         func.length(func.trim(func.coalesce(CheckIn.reflection, ""))) > 0,
@@ -343,6 +426,7 @@ async def sweep_memory_index(
             select(CheckIn.id, CheckIn.user_id)
             .select_from(CheckIn)
             .outerjoin(MemoryChunk, first_check_in)
+            .outerjoin(MemoryIndexAttempt, check_in_attempt)
             .where(
                 or_(has_check_in_text, MemoryChunk.id.is_not(None)),
                 _ai_enabled_for(CheckIn.__tablename__),
@@ -353,7 +437,11 @@ async def sweep_memory_index(
                     < text("now() - interval '15 minutes'"),
                 ),
             )
-            .order_by(CheckIn.created_at.desc())
+            .order_by(
+                MemoryIndexAttempt.last_attempted_at.asc().nullsfirst(),
+                MemoryChunk.created_at.asc().nullsfirst(),
+                CheckIn.created_at.asc(),
+            )
             .limit(limit)
         )
     ).all()
@@ -364,11 +452,17 @@ async def sweep_memory_index(
         MemoryChunk.user_id == AIInteraction.user_id,
         MemoryChunk.chunk_index == 0,
     )
+    conversation_attempt = and_(
+        MemoryIndexAttempt.source_type == CONVERSATION_SOURCE,
+        MemoryIndexAttempt.source_id == AIInteraction.id,
+        MemoryIndexAttempt.user_id == AIInteraction.user_id,
+    )
     conversations = (
         await db.execute(
             select(AIInteraction.id, AIInteraction.user_id)
             .select_from(AIInteraction)
             .outerjoin(MemoryChunk, first_conversation)
+            .outerjoin(MemoryIndexAttempt, conversation_attempt)
             .where(
                 or_(
                     func.length(func.trim(AIInteraction.question)) >= 40,
@@ -381,7 +475,11 @@ async def sweep_memory_index(
                     < text("now() - interval '15 minutes'"),
                 ),
             )
-            .order_by(AIInteraction.created_at.desc())
+            .order_by(
+                MemoryIndexAttempt.last_attempted_at.asc().nullsfirst(),
+                MemoryChunk.created_at.asc().nullsfirst(),
+                AIInteraction.created_at.asc(),
+            )
             .limit(limit)
         )
     ).all()
@@ -397,7 +495,7 @@ async def sweep_memory_index(
         for row in conversations
     ]
 
-    consecutive_failures = 0
+    await _record_index_attempts(db, work)
     for source_type, source_id, user_id in work:
         try:
             await index_source(
@@ -407,14 +505,20 @@ async def sweep_memory_index(
                 user_id=user_id,
             )
             stats["indexed"] += 1
-            consecutive_failures = 0
-        except Exception:
+        except Exception as error:
             await db.rollback()
             stats["failed"] += 1
-            consecutive_failures += 1
             logger.exception("Memory indexing failed for source type %s", source_type)
-            if consecutive_failures >= 3:
-                break
+            await db.execute(
+                update(MemoryIndexAttempt)
+                .where(
+                    MemoryIndexAttempt.source_type == source_type,
+                    MemoryIndexAttempt.source_id == source_id,
+                    MemoryIndexAttempt.user_id == user_id,
+                )
+                .values(last_error=type(error).__name__[:100])
+            )
+            await db.commit()
 
     try:
         stats["reembedded"] = await reembed_stale_model_chunks(db, limit=limit)

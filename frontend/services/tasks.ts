@@ -3,9 +3,15 @@ import { API_BASE_URL, fetchWithTimeout } from './api';
 import { getAuthHeader } from './supabase';
 
 const AI_UNAVAILABLE = "Elvyn's AI is temporarily unavailable. Please try again shortly.";
-import { cancelTaskReminder, scheduleTaskReminder } from './notifications';
-import { removeTaskFromCalendar } from './calendarSync';
+import {
+  cancelTaskReminder,
+  rescheduleTaskReminder,
+  scheduleTaskReminder,
+  type ScheduleResult,
+} from './notifications';
+import { removeTaskFromCalendar, syncTaskToCalendar } from './calendarSync';
 import { localTimeZone } from '../utils/localDate';
+import type { RecurrenceRulePayload } from '../utils/recurrenceRule';
 import type { Task } from '../types/task';
 
 export async function getTasks() {
@@ -23,19 +29,18 @@ interface TaskInput {
   due_date_is_all_day?: boolean | null;
   reminder_time?: string;
   recurrence?: string;
-  recurrence_rule?: {
-    frequency: 'daily' | 'weekly' | 'monthly';
-    interval?: number;
-    days_of_week?: number[];
-    start_date: string;
-    local_time?: string;
-    timezone?: string;
-    end_date?: string;
-    occurrence_limit?: number;
-  };
+  recurrence_rule?: RecurrenceRulePayload;
+  calendar_sync?: boolean;
 }
 
-export async function createTask(input: TaskInput): Promise<Task> {
+/**
+ * A saved task plus the outcome of its local reminder scheduling, so the UI
+ * can distinguish "task saved" from "reminder set". `reminder` is null only
+ * when no reminder was requested.
+ */
+export type TaskMutationResult = { task: Task; reminder: ScheduleResult | null };
+
+export async function createTask(input: TaskInput): Promise<TaskMutationResult> {
   const res = await fetch(`${API_BASE_URL}/api/tasks`, {
     method: 'POST',
     headers: await getAuthHeader(),
@@ -46,12 +51,13 @@ export async function createTask(input: TaskInput): Promise<Task> {
     throw new Error(`Couldn't create task (${res.status}): ${detail}`);
   }
   const task: Task = await res.json();
-  if (task.reminder_time)
-    await scheduleTaskReminder(task.id, task.title, new Date(task.reminder_time), task.priority_reminder);
-  return task;
+  const reminder = task.reminder_time
+    ? await scheduleTaskReminder(task.id, task.title, new Date(task.reminder_time), task.priority_reminder)
+    : null;
+  return { task, reminder };
 }
 
-export async function updateTask(taskId: string, input: Partial<TaskInput>): Promise<Task> {
+export async function updateTask(taskId: string, input: Partial<TaskInput>): Promise<TaskMutationResult> {
   const res = await fetch(`${API_BASE_URL}/api/tasks/${taskId}`, {
     method: 'PATCH',
     headers: await getAuthHeader(),
@@ -62,10 +68,13 @@ export async function updateTask(taskId: string, input: Partial<TaskInput>): Pro
     throw new Error(`Couldn't update task (${res.status}): ${detail}`);
   }
   const task: Task = await res.json();
-  await cancelTaskReminder(taskId);
-  if (task.reminder_time)
-    await scheduleTaskReminder(task.id, task.title, new Date(task.reminder_time), task.priority_reminder);
-  return task;
+  const reminder = await rescheduleTaskReminder(
+    taskId,
+    task.title,
+    task.reminder_time ? new Date(task.reminder_time) : null,
+    task.priority_reminder,
+  );
+  return { task, reminder };
 }
 
 export async function deleteTask(taskId: string) {
@@ -125,7 +134,7 @@ export async function notNowTask(
   taskId: string,
   option: 'later_today' | 'tomorrow' | 'custom',
   customTime?: Date,
-): Promise<Task> {
+): Promise<TaskMutationResult> {
   let snoozedUntil: Date;
   const now = new Date();
 
@@ -149,9 +158,9 @@ export async function notNowTask(
   const task: Task = await res.json();
 
   await cancelTaskReminder(taskId);
-  await scheduleTaskReminder(task.id, task.title, snoozedUntil, task.priority_reminder);
+  const reminder = await scheduleTaskReminder(task.id, task.title, snoozedUntil, task.priority_reminder);
 
-  return task;
+  return { task, reminder };
 }
 
 // "Reschedule" — genuinely changes the planned due date/time, not a snooze.
@@ -160,7 +169,7 @@ export async function rescheduleTask(
   dueDate?: Date,
   reminderTime?: Date,
   dueDateIsAllDay = true,
-): Promise<Task> {
+): Promise<TaskMutationResult> {
   const res = await fetch(`${API_BASE_URL}/api/tasks/${taskId}/reschedule`, {
     method: 'PATCH',
     headers: await getAuthHeader(),
@@ -173,10 +182,17 @@ export async function rescheduleTask(
   if (!res.ok) throw new Error("Couldn't reschedule this task.");
   const task: Task = await res.json();
 
-  await cancelTaskReminder(taskId);
-  if (reminderTime) await scheduleTaskReminder(task.id, task.title, reminderTime, task.priority_reminder);
+  const reminder = await rescheduleTaskReminder(taskId, task.title, reminderTime ?? null, task.priority_reminder);
+  if (task.calendar_sync) {
+    try {
+      await syncTaskToCalendar(task);
+    } catch (error) {
+      // The server save already succeeded; the foreground pass repairs the event.
+      console.warn('Could not update the calendar event after rescheduling', error);
+    }
+  }
 
-  return task;
+  return { task, reminder };
 }
 
 // Completion now owns its own side effects — the screen no longer
@@ -190,6 +206,7 @@ export async function completeTask(taskId: string): Promise<Task> {
   const task: Task = await res.json();
 
   await cancelTaskReminder(taskId);
+  await removeTaskFromCalendar(taskId);
 
   return task;
 }
@@ -202,6 +219,7 @@ export async function cancelTask(taskId: string): Promise<Task> {
   if (!res.ok) throw new Error("Couldn't cancel this task.");
   const task: Task = await res.json();
   await cancelTaskReminder(taskId);
+  await removeTaskFromCalendar(taskId);
   return task;
 }
 
@@ -240,11 +258,30 @@ export async function getUpcomingTasks(days = 14): Promise<UpcomingReminderTask[
   return response.json();
 }
 
+export async function getCalendarSyncTasks(): Promise<Task[]> {
+  const response = await fetch(`${API_BASE_URL}/api/tasks/calendar-sync`, {
+    headers: await getAuthHeader(),
+  });
+  if (!response.ok) throw new Error("Couldn't sync calendar tasks.");
+  return response.json();
+}
+
 export async function getUndatedTasks(): Promise<Task[]> {
   const response = await fetch(`${API_BASE_URL}/api/tasks/undated`, {
     headers: await getAuthHeader(),
   });
   if (!response.ok) throw new Error("Couldn't load undated tasks.");
+  return response.json();
+}
+
+export type OverdueTasksResult = { count: number; tasks: Task[] };
+
+export async function getOverdueTasks(limit = 20): Promise<OverdueTasksResult> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  const response = await fetch(`${API_BASE_URL}/api/tasks/overdue?${params}`, {
+    headers: await getAuthHeader(),
+  });
+  if (!response.ok) throw new Error("Couldn't load overdue tasks.");
   return response.json();
 }
 
@@ -296,5 +333,14 @@ export async function editTaskSeries(
     body: JSON.stringify({ scope, ...changes }),
   });
   if (!response.ok) throw new Error("Couldn't update this recurring task.");
-  return response.json();
+  const task: Task = await response.json();
+  if (task.calendar_sync) {
+    try {
+      await syncTaskToCalendar(task);
+    } catch (error) {
+      // The server save already succeeded; the foreground pass repairs the event.
+      console.warn('Could not update the calendar event after editing the series', error);
+    }
+  }
+  return task;
 }

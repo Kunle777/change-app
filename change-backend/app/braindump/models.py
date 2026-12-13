@@ -3,7 +3,7 @@ from datetime import datetime
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy import DateTime, ForeignKey, String, func
 from sqlalchemy.orm import Mapped, mapped_column
-from app.database import Base
+from app.db_base import Base
 
 class BrainDump(Base):
     __tablename__ = "brain_dumps"

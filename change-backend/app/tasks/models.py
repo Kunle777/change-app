@@ -4,7 +4,7 @@ from datetime import date, datetime, time
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy import Date, DateTime, Time, func, ForeignKey, Enum, String, Boolean, Index, text, Integer
 from sqlalchemy.dialects.postgresql import JSONB, ARRAY
-from app.database import Base
+from app.db_base import Base
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.users.models import User
 
@@ -46,6 +46,7 @@ class TaskSeries(Base):
     end_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     occurrence_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
     generated_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    calendar_sync: Mapped[bool] = mapped_column(Boolean, server_default="false", default=False, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
@@ -93,6 +94,7 @@ class Task(Base):
         UUID(as_uuid=True), ForeignKey("task_series.id", ondelete="SET NULL"), nullable=True, index=True
     )
     occurrence_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    calendar_sync: Mapped[bool] = mapped_column(Boolean, server_default="false", default=False, nullable=False)
     source_brain_dump_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("brain_dumps.id", ondelete="SET NULL"), nullable=True, index=True
     )
@@ -174,6 +176,11 @@ class TaskEventOutbox(Base):
             postgresql_where=text("event_type = 'reminder_scheduled' AND task_id IS NOT NULL"),
         ),
         Index("ix_task_event_outbox_created_at", "created_at"),
+        Index(
+            "ix_task_event_outbox_retry_order",
+            text("COALESCE(last_attempted_at, created_at)"),
+            text("created_at"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -193,3 +200,6 @@ class TaskEventOutbox(Base):
     )
     attempts: Mapped[int] = mapped_column(nullable=False, server_default="0")
     last_error: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    last_attempted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )

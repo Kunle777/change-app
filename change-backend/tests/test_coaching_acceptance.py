@@ -210,7 +210,7 @@ class BehaviorAcceptanceTests(unittest.IsolatedAsyncioTestCase):
 class RetrievalAcceptanceTests(unittest.IsolatedAsyncioTestCase):
     async def test_embedding_failure_degrades_to_unavailable(self):
         with patch.object(
-            retrieval, "memory_access",
+            retrieval, "lock_memory_access",
             new=AsyncMock(return_value=MemoryAccess(True, "ok")),
         ), patch.object(
             retrieval, "embed_texts", new=AsyncMock(side_effect=RuntimeError("down"))

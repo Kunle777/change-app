@@ -1,10 +1,11 @@
 import { useCallback, useState } from 'react';
-import { Alert, Image, ScrollView, Text, TouchableOpacity, View } from 'react-native';
+import { Alert, Image, Linking, Platform, ScrollView, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { supabase } from '../services/supabase';
-import { getMyProfile } from '../services/users';
+import { getMasterCalendarSync, getMyProfile, setMasterCalendarSync } from '../services/users';
+import { reconcileCalendarEvents, requestCalendarPermission } from '../services/calendarSync';
 import { useColors } from '../theme/colors';
 import { useTheme } from '../contexts/ThemeContext';
 import { SettingsGroup, SettingsRow } from '../components/settings/SettingsRow';
@@ -17,13 +18,49 @@ export default function MoreScreen({ navigation }: any) {
   const [name, setName] = useState<string | null>(null);
   const [email, setEmail] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [masterSync, setMasterSync] = useState<boolean | null>(null);
+  const [savingMasterSync, setSavingMasterSync] = useState(false);
 
   useFocusEffect(
     useCallback(() => {
       supabase.auth.getUser().then(({ data }) => setEmail(data.user?.email ?? null));
       getMyProfile().then((p) => setName(p.first_name ?? null)).catch(() => {});
+      // Always read the master switch fresh: a cached value could predate a
+      // change made on another device. When unreadable, show ON so the
+      // display preserves current behaviour; enforcement reads fresh too.
+      getMasterCalendarSync().then(setMasterSync).catch(() => setMasterSync(true));
     }, []),
   );
+
+  async function toggleMasterSync(next: boolean) {
+    if (savingMasterSync) return;
+    setSavingMasterSync(true);
+    try {
+      // Display only the server-confirmed value; a rejection keeps the old one.
+      const saved = await setMasterCalendarSync(next);
+      setMasterSync(saved);
+      if (saved && Platform.OS !== 'web' && !(await requestCalendarPermission())) {
+        Alert.alert(
+          'Calendar access needed',
+          'Calendar sync is on, but Elvyn cannot add events to this phone without calendar access.',
+          [
+            { text: 'Open settings', onPress: () => Linking.openSettings() },
+            { text: 'OK' },
+          ],
+        );
+      }
+      // Apply the change on this device now instead of waiting for the next
+      // foreground: cleanup on OFF, restoration of eligible events on ON.
+      void reconcileCalendarEvents();
+    } catch (err) {
+      Alert.alert(
+        "Couldn't update calendar sync",
+        err instanceof Error ? err.message : 'Please try again.',
+      );
+    } finally {
+      setSavingMasterSync(false);
+    }
+  }
 
   function handleLogout() {
     Alert.alert('Log out', 'Are you sure you want to log out?', [
@@ -91,11 +128,23 @@ export default function MoreScreen({ navigation }: any) {
           <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
         </TouchableOpacity>
 
-        <SettingsGroup label="Preferences">
+        <SettingsGroup
+          label="Preferences"
+          footer="Turning Calendar Sync off removes Elvyn's events from your phones. Your per-task choices are kept."
+        >
           <SettingsRow icon="notifications-outline" title="Notifications" subtitle="Reminders and system alerts" onPress={() => navigation.navigate('NotificationSettings')} />
           <SettingsRow icon="contrast-outline" title="Appearance" subtitle="Light, dark or system" onPress={() => navigation.navigate('Appearance')} />
           <SettingsRow icon="checkbox-outline" title="Check-ins" subtitle="Morning and evening prompts" onPress={() => navigation.navigate('CheckInSettings')} />
           <SettingsRow icon="volume-high-outline" title="Voice" subtitle="Spoken replies and auto-speak" onPress={() => navigation.navigate('VoiceSettings')} />
+          <SettingsRow
+            icon="calendar-outline"
+            title="Calendar Sync"
+            subtitle="Sync tasks with your phone calendars"
+            switchValue={masterSync ?? true}
+            onSwitch={toggleMasterSync}
+            switchDisabled={savingMasterSync}
+            loading={masterSync === null || savingMasterSync}
+          />
           <SettingsRow icon="shield-checkmark-outline" title="Security & Privacy" subtitle="Password and your data" onPress={() => navigation.navigate('SecurityPrivacy')} last />
         </SettingsGroup>
 

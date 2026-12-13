@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useMemo, useState, useCallback, useRef } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -19,8 +19,13 @@ import { useFocusEffect } from '@react-navigation/native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import BrainDumpCard from '../components/braindump/BrainDumpCard';
+import BrainDumpSkeleton from '../components/braindump/BrainDumpSkeleton';
 import DumpDetailSheet from '../components/braindump/DumpDetailSheet';
 import EditDumpSheet from '../components/braindump/EditDumpSheet';
+import Button from '../components/ui/Button';
+import ConfirmDialog from '../components/ui/ConfirmDialog';
+import TopRefreshBar from '../components/ui/TopRefreshBar';
+import { createRefreshController, useRefreshActive } from '../utils/refreshController';
 import ElvynMascot from '../components/ElvynMascot';
 import VoiceCaptureButton from '../components/VoiceCaptureButton';
 import { createBrainDump, deleteBrainDump, getRecentDumps } from '../services/braindump';
@@ -47,8 +52,11 @@ export default function BrainDumpScreen() {
   const [inputFocused, setInputFocused] = useState(false);
   const [dumps, setDumps] = useState<BrainDump[]>([]);
   const [saving, setSaving] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
   const [loadingDumps, setLoadingDumps] = useState(true);
+  // Single-flight refresh: duplicate pulls are dropped, and the indicator
+  // clears on success, failure, or throw.
+  const refresh = useMemo(() => createRefreshController(), []);
+  const refreshing = useRefreshActive(refresh);
   const [loadFailed, setLoadFailed] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
   const [voiceFailed, setVoiceFailed] = useState(false);
@@ -57,6 +65,7 @@ export default function BrainDumpScreen() {
   const [sheetVisible, setSheetVisible] = useState(false);
   const [menuDump, setMenuDump] = useState<BrainDump | null>(null);
   const [editingDump, setEditingDump] = useState<BrainDump | null>(null);
+  const [confirmingDelete, setConfirmingDelete] = useState<BrainDump | null>(null);
   const [deleting, setDeleting] = useState(false);
 
   const loadDumps = useCallback(async () => {
@@ -78,8 +87,11 @@ export default function BrainDumpScreen() {
     }, [loadDumps]),
   );
 
+  const saveInFlight = useRef(false);
+
   const handleSave = async () => {
-    if (!content.trim() || saving) return;
+    if (!content.trim() || saveInFlight.current) return;
+    saveInFlight.current = true;
     setSaving(true);
     setSaveFailed(false);
     try {
@@ -92,6 +104,7 @@ export default function BrainDumpScreen() {
       console.warn('Failed to save brain dump:', error);
       setSaveFailed(true);
     } finally {
+      saveInFlight.current = false;
       setSaving(false);
     }
   };
@@ -103,16 +116,15 @@ export default function BrainDumpScreen() {
     setVoiceFailed(false);
   };
 
-  const onRefresh = async () => {
-    setRefreshing(true);
-    try {
-      await loadDumps();
-    } finally {
-      setRefreshing(false);
-    }
+  const onRefresh = () => {
+    void refresh.run(loadDumps);
   };
 
+  const deleteInFlight = useRef(false);
+
   const handleDelete = async (dump: BrainDump) => {
+    if (deleteInFlight.current) return;
+    deleteInFlight.current = true;
     setDeleting(true);
     try {
       await deleteBrainDump(dump.id);
@@ -131,22 +143,15 @@ export default function BrainDumpScreen() {
         Alert.alert('Could not delete brain dump', message);
       }
     } finally {
+      deleteInFlight.current = false;
       setDeleting(false);
+      setConfirmingDelete(null);
     }
   };
 
   const confirmDelete = (dump: BrainDump) => {
     setMenuDump(null);
-    const confirmation = 'This will also remove it from AI memory.';
-    if (Platform.OS === 'web') {
-      if (window.confirm(`Delete this brain dump? ${confirmation}`)) void handleDelete(dump);
-      return;
-    }
-
-    Alert.alert('Delete brain dump?', confirmation, [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Delete', style: 'destructive', onPress: () => void handleDelete(dump) },
-    ]);
+    setConfirmingDelete(dump);
   };
 
   const listHeader = (
@@ -346,6 +351,7 @@ export default function BrainDumpScreen() {
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: colors.background }} edges={['top']}>
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+        <TopRefreshBar active={refreshing} />
         <FlatList
           data={dumps}
           keyExtractor={(item) => item.id}
@@ -374,15 +380,24 @@ export default function BrainDumpScreen() {
           ListEmptyComponent={
             <View style={{ alignItems: 'center', paddingHorizontal: gutter, paddingTop: 22, paddingBottom: 28 }}>
               {loadingDumps ? (
-                <ActivityIndicator color={colors.primary} />
+                <View style={{ width: '100%' }}>
+                  <BrainDumpSkeleton />
+                  <BrainDumpSkeleton />
+                  <BrainDumpSkeleton />
+                </View>
               ) : loadFailed ? (
-                <Text
-                  accessibilityRole="alert"
-                  maxFontSizeMultiplier={1.4}
-                  style={{ color: colors.textMuted, fontSize: 14, lineHeight: 20, textAlign: 'center' }}
-                >
-                  {LOAD_ERROR}
-                </Text>
+                <View style={{ alignItems: 'center', width: '100%' }}>
+                  <Text
+                    accessibilityRole="alert"
+                    maxFontSizeMultiplier={1.4}
+                    style={{ color: colors.textMuted, fontSize: 14, lineHeight: 20, textAlign: 'center' }}
+                  >
+                    {LOAD_ERROR}
+                  </Text>
+                  <View style={{ marginTop: 12, minWidth: 180 }}>
+                    <Button label="Try again" variant="secondary" size="sm" onPress={() => void refresh.run(loadDumps)} />
+                  </View>
+                </View>
               ) : (
                 <>
                   <ElvynMascot variant="supportive" size={84} />
@@ -495,6 +510,21 @@ export default function BrainDumpScreen() {
           }}
         />
       ) : null}
+
+      <ConfirmDialog
+        visible={confirmingDelete !== null}
+        title="Delete brain dump?"
+        message="This will also remove it from AI memory."
+        confirmLabel="Delete"
+        destructive
+        loading={deleting}
+        onConfirm={() => {
+          if (confirmingDelete) void handleDelete(confirmingDelete);
+        }}
+        onCancel={() => {
+          if (!deleting) setConfirmingDelete(null);
+        }}
+      />
     </SafeAreaView>
   );
 }

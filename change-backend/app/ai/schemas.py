@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 from typing import Literal
 
 class ChatRequest(BaseModel):
-    message: str
+    message: str = Field(max_length=4000)
     conversation_id: UUID | None = None
     idempotency_key: UUID | None = None
 
@@ -75,6 +75,8 @@ class ConversationTurn(BaseModel):
 
 class ConversationDetail(ConversationSummary):
     messages: list[ConversationTurn]
+    has_more: bool = False
+    next_cursor: UUID | None = None
 
 
 class PendingActionSummary(BaseModel):

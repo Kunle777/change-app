@@ -193,11 +193,12 @@ class RLSContextWiringTests(unittest.IsolatedAsyncioTestCase):
                     SimpleNamespace(credentials="token"), db
                 )
         self.assertEqual(raised.exception.status_code, 404)
-        self.assertGreaterEqual(len(db.statements), 2)
+        self.assertGreaterEqual(len(db.statements), 3)
         first_sql, first_params = db.statements[0]
         self.assertIn("set_config('app.current_user_id'", first_sql)
         self.assertEqual(first_params.get("user_id"), str(USER))
-        self.assertIn("FROM users", db.statements[1][0])
+        self.assertIn("FROM deleted_user_identities", db.statements[1][0])
+        self.assertIn("FROM users", db.statements[2][0])
 
     async def test_deletion_route_sets_identity_before_service(self):
         seen = []

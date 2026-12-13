@@ -4,11 +4,12 @@ import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from uuid import UUID
 
 from app.memory.browse import browse_entries
 from app.memory.embedding import embed_texts
 from app.memory.lexical import content_terms
-from app.memory.policy import memory_access
+from app.memory.policy import lock_memory_access
 from app.memory.service import search_by_vector
 from app.memory.time_parse import TimeWindow, parse_time_window, safe_zone
 from app.ai.safe_text import redact_internal_identifiers
@@ -201,12 +202,13 @@ async def retrieve_memories(db, *, user_id, question: str, intent: str | None,
                             previous_question: str | None = None, tz_name: str | None = None,
                             now: datetime | None = None, needed: bool | None = None,
                             source_types: tuple[str, ...] | list[str] | None = None,
-                            exclude_source_ids: list | None = None) -> RetrievalResult:
+                            exclude_source_ids: list | None = None,
+                            exclude_conversation_id: UUID | None = None) -> RetrievalResult:
     if needed is False or (needed is None and not should_retrieve(question, intent)):
         return RetrievalResult("not_needed")
     now = now or datetime.now(timezone.utc)
     try:
-        access = await memory_access(db, user_id)
+        access = await lock_memory_access(db, user_id)
         if not access.allowed:
             logger.info("memory retrieval: state=blocked reason=%s intent=%s", access.reason, intent)
             return RetrievalResult("blocked", reason=access.reason)
@@ -230,6 +232,7 @@ async def retrieve_memories(db, *, user_id, question: str, intent: str | None,
                 source_types=source_types,
                 since=window.since if window else None,
                 until=window.until if window else None,
+                exclude_conversation_id=exclude_conversation_id,
             )
         if exclude_source_ids:
             excluded = {str(item) for item in exclude_source_ids}

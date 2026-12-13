@@ -30,6 +30,9 @@ class FakeResult:
     def scalar_one_or_none(self):
         return self.value
 
+    def first(self):
+        return (True, True)
+
     def scalars(self):
         return self
 
@@ -45,6 +48,44 @@ class FakeSession:
         self.refresh = AsyncMock()
         self.commit = AsyncMock()
         self.rollback = AsyncMock()
+        self.bind = FakeBind()
+
+
+class FakeConnection:
+    def __init__(self):
+        self.active_transaction = False
+        self.execute = AsyncMock(side_effect=self._execute)
+        self.rollback = AsyncMock(side_effect=self._rollback)
+        self.invalidate = AsyncMock()
+
+    async def _execute(self, *_args, **_kwargs):
+        self.active_transaction = True
+        return SimpleNamespace(scalar_one=lambda: True)
+
+    def in_transaction(self):
+        return self.active_transaction
+
+    def _rollback(self):
+        self.active_transaction = False
+
+
+class FakeConnectionContext:
+    def __init__(self, connection):
+        self.connection = connection
+
+    async def __aenter__(self):
+        return self.connection
+
+    async def __aexit__(self, *_args):
+        return False
+
+
+class FakeBind:
+    def __init__(self):
+        self.connection = FakeConnection()
+
+    def connect(self):
+        return FakeConnectionContext(self.connection)
 
 
 def _pending_row(pending_id, status="pending", tool_name="update_task", arguments=None):
@@ -1008,6 +1049,7 @@ class AIActionTests(unittest.IsolatedAsyncioTestCase):
             memory_sources=[],
             context_used="",
             freshness=SimpleNamespace(tier=SimpleNamespace(value="rich")),
+            estimated_input_tokens=100,
         )
         with patch.object(
             ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
@@ -1048,6 +1090,7 @@ class AIActionTests(unittest.IsolatedAsyncioTestCase):
             memory_sources=[],
             context_used="",
             freshness=SimpleNamespace(tier=SimpleNamespace(value="rich")),
+            estimated_input_tokens=100,
         )
         with patch.object(
             ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
@@ -1094,6 +1137,7 @@ class AIActionTests(unittest.IsolatedAsyncioTestCase):
             memory_sources=[],
             context_used="",
             freshness=SimpleNamespace(tier=SimpleNamespace(value="rich")),
+            estimated_input_tokens=100,
         )
         with patch.object(
             ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
@@ -1115,55 +1159,18 @@ class AIActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.intent, "general_coaching")
         self.assertEqual(result.conversation_id, conversation.id)
 
-    async def test_chat_defaults_timezone_from_loaded_user(self):
-        from app.ai.freshness_service import DEFAULT_TIMEZONE
+    async def test_new_chat_creates_a_fresh_conversation_without_lookup(self):
+        db = FakeSession()
+        user_id = uuid.uuid4()
 
-        seen = {}
+        first = await ai_service.create_conversation(db, user_id, "First chat")
+        second = await ai_service.create_conversation(db, user_id, "Second chat")
 
-        async def capture(db, user_id, message, timezone_name):
-            seen["timezone_name"] = timezone_name
-            raise RuntimeError("stop after capture")
-
-        user = SimpleNamespace(id=uuid.uuid4(), last_active_timezone=None)
-        with patch.object(
-            ai_service, "get_or_create_active_conversation", new=capture
-        ):
-            with self.assertRaises(RuntimeError):
-                await ai_service.handle_chat(FakeSession(), user, "hello")
-        # None everywhere must still resolve without a query downstream.
-        self.assertEqual(seen["timezone_name"], DEFAULT_TIMEZONE)
-
-    async def test_chat_uses_stored_timezone_when_request_has_none(self):
-        seen = {}
-
-        async def capture(db, user_id, message, timezone_name):
-            seen["timezone_name"] = timezone_name
-            raise RuntimeError("stop after capture")
-
-        user = SimpleNamespace(id=uuid.uuid4(), last_active_timezone="Africa/Lagos")
-        with patch.object(
-            ai_service, "get_or_create_active_conversation", new=capture
-        ):
-            with self.assertRaises(RuntimeError):
-                await ai_service.handle_chat(FakeSession(), user, "hello")
-        self.assertEqual(seen["timezone_name"], "Africa/Lagos")
-
-    async def test_chat_prefers_request_timezone_over_stored(self):
-        seen = {}
-
-        async def capture(db, user_id, message, timezone_name):
-            seen["timezone_name"] = timezone_name
-            raise RuntimeError("stop after capture")
-
-        user = SimpleNamespace(id=uuid.uuid4(), last_active_timezone="Africa/Lagos")
-        with patch.object(
-            ai_service, "get_or_create_active_conversation", new=capture
-        ):
-            with self.assertRaises(RuntimeError):
-                await ai_service.handle_chat(
-                    FakeSession(), user, "hello", timezone_name="Europe/Paris"
-                )
-        self.assertEqual(seen["timezone_name"], "Europe/Paris")
+        self.assertIsNot(first, second)
+        self.assertEqual(first.title, "First chat")
+        self.assertEqual(second.title, "Second chat")
+        db.execute.assert_not_awaited()
+        self.assertEqual(db.add.call_count, 2)
 
     async def test_increment_usage_is_a_single_atomic_upsert(self):
         from sqlalchemy.dialects import postgresql
@@ -1282,6 +1289,7 @@ def _recovery_coaching(**overrides):
         memory_sources=[],
         context_used="",
         freshness=SimpleNamespace(tier=SimpleNamespace(value="rich")),
+        estimated_input_tokens=100,
     )
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -1577,7 +1585,8 @@ class ReminderToolTests(unittest.IsolatedAsyncioTestCase):
             request_message="Add a task to read on C Sharp for December 13, 2026 at 4 PM",
         )
         self.assertEqual(normalized["reminder_time"], "2026-12-13T14:30:00+00:00")
-        self.assertIn("reminder at 2026-12-13T15:30:00", summary)
+        self.assertIn("reminder at Sun 13 Dec, 3:30 PM WAT", summary)
+        self.assertNotIn("2026-12-13T15:30:00", summary)
 
     async def test_create_validation_rejects_bad_reminder(self):
         user = self._lagos_user()

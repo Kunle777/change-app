@@ -74,7 +74,7 @@ class UnavailableRetrievalTests(unittest.IsolatedAsyncioTestCase):
     async def test_embedding_outage_never_claims_no_entries(self):
         access = SimpleNamespace(allowed=True, reason="ok")
         with (
-            patch.object(retrieval, "memory_access", new=AsyncMock(return_value=access)),
+            patch.object(retrieval, "lock_memory_access", new=AsyncMock(return_value=access)),
             patch.object(retrieval, "embed_texts", new=AsyncMock(side_effect=RuntimeError("outage"))),
         ):
             result = await retrieval.retrieve_memories(

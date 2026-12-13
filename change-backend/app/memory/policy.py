@@ -49,6 +49,47 @@ async def ai_processing_allowed(db, user_id, user=None) -> MemoryAccess:
     return _decide_ai(consent, ai_on)
 
 
+async def lock_ai_processing_access(db, user_id) -> MemoryAccess:
+    """Recheck consent and hold the user's row until the provider call ends.
+
+    Consent updates take an exclusive row lock. Once this share lock is
+    acquired, revocation waits for the already-authorized provider request
+    to finish; after revocation commits, a new provider request cannot pass.
+    """
+    row = (
+        await db.execute(
+            text(
+                "SELECT u.ai_processing_enabled, f.ai_enabled FROM users u "
+                "LEFT JOIN feature_entitlements f ON f.user_id = u.id "
+                "WHERE u.id = :u FOR SHARE OF u"
+            ),
+            {"u": user_id},
+        )
+    ).first()
+    if row is None:
+        return MemoryAccess(False, "no_user")
+    consent, ai_on = row
+    return _decide_ai(consent, ai_on)
+
+
+async def lock_memory_access(db, user_id) -> MemoryAccess:
+    """Recheck memory permissions while serializing with consent changes."""
+    row = (
+        await db.execute(
+            text(
+                "SELECT u.personal_memory_enabled, f.ai_enabled, "
+                "u.ai_processing_enabled FROM users u "
+                "LEFT JOIN feature_entitlements f ON f.user_id = u.id "
+                "WHERE u.id = :u FOR SHARE OF u"
+            ),
+            {"u": user_id},
+        )
+    ).first()
+    if row is None:
+        return MemoryAccess(False, "no_user")
+    return decide_memory(*row)
+
+
 async def combined_access(db, user_id, user=None) -> tuple[MemoryAccess, MemoryAccess]:
     """Memory and AI-processing decisions from one consent lookup.
 
@@ -118,7 +159,11 @@ async def set_personal_memory(db, user_id, enabled: bool) -> dict:
 
 
 async def set_ai_processing(db, user_id, enabled: bool) -> dict:
-    """Turn AI processing on or off. Never deletes chunks or original content."""
+    """Turn AI processing on or off without deleting source content.
+
+    A revocation waits for provider calls that already hold the consent
+    share lock. When this update commits, no new provider call can start.
+    """
     await db.execute(
         text("UPDATE users SET ai_processing_enabled = :enabled WHERE id = :u"),
         {"enabled": enabled, "u": user_id},

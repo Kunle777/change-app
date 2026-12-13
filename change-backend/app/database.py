@@ -1,41 +1,10 @@
 import os
-from pathlib import Path
-from dotenv import load_dotenv
+
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
-from sqlalchemy.orm import declarative_base
 
 from app.db_context import RLSAwareSession
-
-backend_dir = Path(__file__).resolve().parents[1]
-load_dotenv(dotenv_path=backend_dir / ".env")
-
-def get_database_url() -> str:
-    """Runtime connection: always the least-privilege app role.
-
-    Deliberately has no fallback to the migration-owner URL, so the
-    application can never silently run as postgres.
-    """
-    url = os.getenv("DATABASE_URL")
-    if not url:
-        raise RuntimeError(
-            "DATABASE_URL must be set in change-backend/.env before starting the app."
-        )
-    return url
-
-
-def get_migration_url() -> str:
-    """Migration-owner connection, for Alembic only.
-
-    Prefers the explicit owner URL and falls back to DATABASE_URL for
-    single-URL setups (local development without role separation).
-    """
-    url = os.getenv("SUPABASE_DB_URL") or os.getenv("DATABASE_URL")
-    if not url:
-        raise RuntimeError(
-            "SUPABASE_DB_URL or DATABASE_URL must be set before running Alembic. "
-            "Add it to change-backend/.env or your shell environment."
-        )
-    return url
+from app.db_base import Base
+from app.db_config import get_database_url, get_migration_url
 
 
 DATABASE_URL = get_database_url()
@@ -49,12 +18,28 @@ DATABASE_URL = get_database_url()
 # semantics); the chat path already does.
 ENGINE_CONNECT_ARGS = {"statement_cache_size": 0, "command_timeout": 30}
 
+def _pool_setting(name: str, default: int, minimum: int = 0) -> int:
+    raw_value = os.getenv(name)
+    try:
+        value = default if raw_value is None else int(raw_value)
+    except ValueError as error:
+        raise RuntimeError(f"{name} must be an integer") from error
+    if value < minimum:
+        raise RuntimeError(f"{name} must be at least {minimum}")
+    return value
+
+
+DB_POOL_SIZE = _pool_setting("DB_POOL_SIZE", 3, minimum=1)
+DB_MAX_OVERFLOW = _pool_setting("DB_MAX_OVERFLOW", 1)
+DB_POOL_TIMEOUT = _pool_setting("DB_POOL_TIMEOUT", 10, minimum=1)
+DB_POOL_RECYCLE = _pool_setting("DB_POOL_RECYCLE", 300, minimum=1)
+
 engine = create_async_engine(
     DATABASE_URL,
-    pool_size=5,
-    max_overflow=5,
-    pool_timeout=10,
-    pool_recycle=300,
+    pool_size=DB_POOL_SIZE,
+    max_overflow=DB_MAX_OVERFLOW,
+    pool_timeout=DB_POOL_TIMEOUT,
+    pool_recycle=DB_POOL_RECYCLE,
     # Pre-ping off: it cost a full pooler round trip (measured 0.6-1.5s) on
     # every checkout. pool_recycle=300 already bounds connection age, so a
     # stale pooled connection is recycled within five minutes.
@@ -68,8 +53,6 @@ AsyncSessionLocal = async_sessionmaker(
     expire_on_commit=False,
     class_=RLSAwareSession
 )
-
-Base = declarative_base()
 
 async def get_db():
     async with AsyncSessionLocal() as session:

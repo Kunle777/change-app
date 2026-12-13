@@ -21,7 +21,7 @@ class TaskRecurrenceCreate(BaseModel):
     days_of_week: list[int] = Field(default_factory=list, max_length=7)
     start_date: date
     local_time: time | None = None
-    timezone: str = "Africa/Lagos"
+    timezone: str = Field(default="Africa/Lagos", max_length=64)
     end_date: date | None = None
     occurrence_limit: int | None = Field(default=None, ge=1, le=10000)
 
@@ -53,16 +53,17 @@ class TaskRecurrenceCreate(BaseModel):
 
 
 class TaskCreate(BaseModel):
-    title: str
+    title: str = Field(min_length=1, max_length=300)
     priority: PriorityEnum = PriorityEnum.low
     status: StatusEnum = StatusEnum.pending
-    description: Optional[str] = None
+    description: Optional[str] = Field(default=None, max_length=4000)
     due_date: Optional[datetime] = None
     due_date_is_all_day: bool = False
     reminder_time: Optional[datetime] = None
     priority_reminder: bool = False
     recurrence: Optional[RecurrenceEnum] = None
     recurrence_rule: TaskRecurrenceCreate | None = None
+    calendar_sync: bool = False
 
     @field_validator('priority', 'status', 'recurrence', mode='before')
     @classmethod
@@ -88,6 +89,7 @@ class TaskResponse(BaseModel):
     recurrence: Optional[str]
     has_series: bool = False
     occurrence_date: date | None = None
+    calendar_sync: bool = False
     created_at: datetime
 
     @field_validator('priority', 'status', mode='before')
@@ -96,15 +98,16 @@ class TaskResponse(BaseModel):
         return v.name if hasattr(v, 'name') else str(v)
 
 class TaskUpdate(BaseModel):
-    title: Optional[str] = None
+    title: Optional[str] = Field(default=None, min_length=1, max_length=300)
     priority: Optional[PriorityEnum] = None
     status: Optional[StatusEnum] = None
-    description: Optional[str] = None
+    description: Optional[str] = Field(default=None, max_length=4000)
     due_date: Optional[datetime] = None
     due_date_is_all_day: Optional[bool] = None
     reminder_time: Optional[datetime] = None
     priority_reminder: Optional[bool] = None
     recurrence: Optional[RecurrenceEnum] = None
+    calendar_sync: Optional[bool] = None
 
     @field_validator('priority', 'status', 'recurrence', mode='before')
     @classmethod
@@ -132,5 +135,5 @@ class TaskSnooze(BaseModel):
 class SeriesEditRequest(BaseModel):
     scope: Literal["occurrence", "this_and_future", "entire_series"]
     title: str = Field(min_length=1, max_length=300)
-    description: str | None = None
+    description: str | None = Field(default=None, max_length=4000)
     priority: PriorityEnum

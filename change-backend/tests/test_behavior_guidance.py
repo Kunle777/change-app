@@ -47,6 +47,14 @@ class GuidanceTests(unittest.TestCase):
             self.assertIn(phrase, text)
         self.assertIn("sparingly", SYSTEM_PROMPT)
 
+    def test_financial_management_is_out_of_scope(self):
+        self.assertIn(
+            "ELVYN does not provide financial-management functionality",
+            SYSTEM_PROMPT,
+        )
+        self.assertIn("financial or payment help", SYSTEM_PROMPT)
+        self.assertIn("Do not create tasks for financial transactions", SYSTEM_PROMPT)
+
     def test_rendered_block_carries_the_guidance(self):
         prompt = render_observations([Observation('Observed: "Portfolio" has 3 recorded postponements.', "Portfolio")])
         self.assertIn("Observed:", prompt)

@@ -2,6 +2,7 @@ import asyncio
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
+from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, and_, or_, func
 from app.ai.prompt_builder import build_system_prompt_for_user
@@ -19,10 +20,10 @@ from app.tasks.schemas import TaskCreate, TaskResponse, TaskUpdate, SeriesEditRe
 from app.ai import gemini
 from app.ai.safe_text import redact_internal_identifiers
 from dateutil.relativedelta import relativedelta
-from sqlalchemy.orm import selectinload
 from app.tasks.task_event_service import log_task_event
 from app.tasks.recurrence_service import stop_task_series
 from app.users.models import User
+from app.memory.policy import lock_ai_processing_access
 
 
 def _local_day_start_utc(timezone_name: str | None, target_date: date | None = None) -> datetime:
@@ -106,6 +107,7 @@ async def create_task(
             end_date=rule.end_date,
             occurrence_limit=rule.occurrence_limit,
             generated_count=1,
+            calendar_sync=task_data.calendar_sync,
             is_active=rule.occurrence_limit != 1,
         )
         db.add(series)
@@ -140,6 +142,7 @@ async def create_task(
         recurrence=recurrence,
         series_id=series.id if series else None,
         occurrence_date=series.start_date if series else None,
+        calendar_sync=task_data.calendar_sync,
     )
     db.add(db_task)
     await db.flush()
@@ -166,7 +169,23 @@ async def get_tasks_for_user(db: AsyncSession, user_id: uuid.UUID):
             or_(
                 Task.status != StatusEnum.completed,
                 Task.completed_at >= cutoff,
+                Task.completed_at.is_(None),
             )
+        )
+    )
+    return result.scalars().all()
+
+
+async def get_calendar_sync_tasks(db: AsyncSession, user_id: uuid.UUID):
+    """Every task carrying device-calendar intent, any status.
+
+    The device reconciler needs completed/cancelled/deleted rows too, so it
+    can remove their events. The set is opt-in and small by construction.
+    """
+    result = await db.execute(
+        select(Task).where(
+            Task.user_id == user_id,
+            Task.calendar_sync.is_(True),
         )
     )
     return result.scalars().all()
@@ -178,7 +197,7 @@ async def get_undated_tasks(db: AsyncSession, user_id: uuid.UUID):
         .where(
             Task.user_id == user_id,
             Task.is_deleted.is_(False),
-            Task.status == StatusEnum.pending,
+            Task.status.in_([StatusEnum.pending, StatusEnum.in_progress]),
             Task.due_date.is_(None),
         )
         .order_by(Task.created_at.desc())
@@ -242,6 +261,12 @@ async def update_task(
         if var in ("due_date", "reminder_time") and value is not None:
             value = _utc(value)
         setattr(db_task, var, value)
+
+    if db_task.status == StatusEnum.completed:
+        if old_status != StatusEnum.completed or db_task.completed_at is None:
+            db_task.completed_at = datetime.now(timezone.utc)
+    elif db_task.completed_at is not None:
+        db_task.completed_at = None
 
     if old_reminder_time != db_task.reminder_time:
         db_task.is_reminder_sent = False
@@ -453,20 +478,6 @@ async def record_overdue_task_events(
     await db.commit()
     return logged
 
-async def get_due_reminders(db: AsyncSession):
-    now = datetime.now(timezone.utc)
-    result = await db.execute(
-        select(Task)
-        .options(selectinload(Task.user))
-        .where(
-            Task.reminder_time <= now,
-            Task.is_reminder_sent == False,
-            Task.is_deleted.is_(False),
-            Task.status.in_([StatusEnum.pending, StatusEnum.in_progress]),
-        )
-    )
-    return result.scalars().all()
-
 async def breakdown_task(
     db: AsyncSession,
     task_id: uuid.UUID,
@@ -494,6 +505,12 @@ async def breakdown_task(
         ),
     )
 
+    access = await lock_ai_processing_access(db, user_id)
+    if not access.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="AI features are turned off for this account",
+        )
     steps = await asyncio.to_thread(
         gemini.generate_structured, prompt, context_payload=context
     )
@@ -514,7 +531,9 @@ async def get_completed_recurring_tasks(db: AsyncSession):
     return result.scalars().all()
 
 
-async def mark_task_completed(db: AsyncSession, task_id: uuid.UUID, user_id: uuid.UUID):
+async def mark_task_completed(
+    db: AsyncSession, task_id: uuid.UUID, user_id: uuid.UUID, *, commit: bool = True
+):
     task = await get_task_by_id(db, task_id, user_id)
     if not task:
         return None
@@ -528,7 +547,8 @@ async def mark_task_completed(db: AsyncSession, task_id: uuid.UUID, user_id: uui
             task_id=task.id,
             event_type=TaskEventType.COMPLETED,
         )
-    await db.commit()
+    if commit:
+        await db.commit()
     return task
 
 async def reschedule_task(

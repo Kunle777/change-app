@@ -24,7 +24,7 @@ from app.tasks.task_event_service import log_task_event
 from app.ai import service as ai_service
 from app.ai.errors import AIRequestError, classify_ai_failure
 from app.tasks.voice_parse import parse_voice_task
-from app.memory.policy import ai_processing_allowed
+from app.memory.policy import ai_processing_allowed, lock_ai_processing_access
 from app.ai.freshness_service import effective_timezone_name
 from app.users.security import limiter
 from pydantic import BaseModel, Field
@@ -54,6 +54,8 @@ def _serialize_task(task: Any, user_id: uuid.UUID) -> dict[str, Any]:
         recurrence=task.recurrence,
         has_series=task.series_id is not None,
         occurrence_date=task.occurrence_date,
+        # getattr: rows read before the calendar_sync migration carry no flag yet.
+        calendar_sync=getattr(task, "calendar_sync", False),
         created_at=task.created_at,
     ).model_dump()
     response["title"] = redact_internal_identifiers(response["title"])
@@ -103,6 +105,12 @@ async def parse_voice_task_route(
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Daily AI limit reached")
     try:
         async with ai_service.guarded_usage(db, current_user.id):
+            access = await lock_ai_processing_access(db, current_user.id)
+            if not access.allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="AI features are turned off for this account",
+                )
             result = await parse_voice_task(payload.transcript, payload.today)
     except (AIRequestError, HTTPException):
         raise
@@ -223,6 +231,15 @@ async def tasks_by_date(
         timezone_name or current_user.last_active_timezone,
     )
     return [_serialize_task(task, current_user.id) for task in tasks]
+
+@router.get("/calendar-sync", response_model=list[TaskResponse])
+async def get_calendar_sync_tasks_route(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    tasks = await service.get_calendar_sync_tasks(db, current_user.id)
+    return [_serialize_task(task, current_user.id) for task in tasks]
+
 
 @router.get("/{task_id}", response_model=TaskResponse)
 async def get_task_route(

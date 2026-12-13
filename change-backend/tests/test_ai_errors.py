@@ -106,7 +106,11 @@ def _routed_request(path="/api/tasks/x/breakdown"):
 
 def _failing_db():
     return SimpleNamespace(
-        execute=AsyncMock(), commit=AsyncMock(), rollback=AsyncMock()
+        execute=AsyncMock(
+            return_value=SimpleNamespace(first=lambda: (True, True))
+        ),
+        commit=AsyncMock(),
+        rollback=AsyncMock(),
     )
 
 

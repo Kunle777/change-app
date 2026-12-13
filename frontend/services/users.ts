@@ -20,6 +20,41 @@ export async function getEntitlements() {
   return res.json();
 }
 
+function parseMasterCalendarSync(body: unknown): boolean {
+  const flag = (body as { calendar_sync_enabled?: unknown } | null)?.calendar_sync_enabled;
+  // An incomplete or malformed response is never a usable answer: callers
+  // must treat it as "unknown", never as OFF.
+  if (typeof flag !== 'boolean') throw new Error('Calendar sync state is unavailable.');
+  return flag;
+}
+
+/**
+ * Fresh account-level master switch, bypassing the profile cache: sync
+ * enforcement must always read the latest server truth.
+ */
+export async function getMasterCalendarSync(): Promise<boolean> {
+  const res = await fetch(`${API_BASE_URL}/api/users/me`, {
+    headers: await getAuthHeader(),
+  });
+  if (!res.ok) throw new Error('Failed to fetch calendar sync setting.');
+  return parseMasterCalendarSync(await res.json());
+}
+
+export async function setMasterCalendarSync(enabled: boolean): Promise<boolean> {
+  const res = await fetch(`${API_BASE_URL}/api/auth/me/calendar-sync`, {
+    method: 'PATCH',
+    headers: await getAuthHeader(),
+    body: JSON.stringify({ enabled }),
+  });
+  if (!res.ok) throw new Error('Failed to update calendar sync setting.');
+  invalidateProfileCache();
+  const body = await res.json();
+  if (typeof body?.calendar_sync_enabled !== 'boolean') {
+    throw new Error('Calendar sync state is unavailable.');
+  }
+  return body.calendar_sync_enabled;
+}
+
 let cachedProfile: any = null;
 let cachedProfileAt = 0;
 let profileInflight: Promise<any> | null = null;

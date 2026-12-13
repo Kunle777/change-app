@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { View, Text, TouchableOpacity, ScrollView, ActivityIndicator, Alert, TextInput } from 'react-native';
+import { View, Text, TouchableOpacity, ScrollView, ActivityIndicator, Alert, Linking, TextInput } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
@@ -7,8 +7,19 @@ import { Task } from '../types/task';
 import RescheduleSheet from '../components/tasks/RescheduleSheet';
 import VoiceCaptureButton from '../components/VoiceCaptureButton';
 import { getSelectedTtsProvider, getTtsController, selectTtsProvider } from '../services/voice';
-import { getTaskById, breakdownTask, stopTaskSeries, editTaskSeries, createTask, type SeriesEditScope } from '../services/tasks';
+import { getTaskById, breakdownTask, stopTaskSeries, editTaskSeries, type SeriesEditScope } from '../services/tasks';
+import { suggestionToPrefill } from '../utils/taskPrefill';
 import { completeTask, notNowTask, rescheduleTask } from '../services/tasks';
+import { scheduleFailureAlert, type ScheduleResult } from '../services/notifications';
+
+function alertReminderFailure(reminder: ScheduleResult | null) {
+  const failure = scheduleFailureAlert(reminder);
+  if (!failure) return;
+  Alert.alert(failure.title, failure.message, [
+    ...(failure.showSettings ? [{ text: 'Open settings', onPress: () => Linking.openSettings() }] : []),
+    { text: 'OK' },
+  ]);
+}
 import { useColors } from '../theme/colors';
 import type { ThemeColors } from '../theme/colors';
 import { isTaskOverdue } from '../utils/taskDates';
@@ -33,7 +44,6 @@ export default function TaskDetailScreen({ route, navigation }: any) {
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [breakdownLoading, setBreakdownLoading] = useState(false);
   const [steps, setSteps] = useState<BreakdownStep[] | null>(null);
-  const [addingSteps, setAddingSteps] = useState(false);
   const [showNotNowOptions, setShowNotNowOptions] = useState(false);
   const [rescheduleVisible, setRescheduleVisible] = useState(false);
   const [editingSeries, setEditingSeries] = useState(false);
@@ -127,9 +137,10 @@ export default function TaskDetailScreen({ route, navigation }: any) {
   async function handleNotNow(option: 'later_today' | 'tomorrow') {
     setActionLoading('not_now');
     try {
-      const updated = await notNowTask(taskId, option);
+      const { task: updated, reminder } = await notNowTask(taskId, option);
       setTask(updated);
       setShowNotNowOptions(false);
+      alertReminderFailure(reminder);
       navigation.goBack();
     } catch (err) {
       Alert.alert("Couldn't postpone this task.", 'Please try again.');
@@ -145,8 +156,9 @@ export default function TaskDetailScreen({ route, navigation }: any) {
   async function handleSaveReschedule(dueDate: Date, reminderTime?: Date) {
     setActionLoading('reschedule');
     try {
-      const updated = await rescheduleTask(taskId, dueDate, reminderTime);
+      const { task: updated, reminder } = await rescheduleTask(taskId, dueDate, reminderTime);
       setTask(updated);
+      alertReminderFailure(reminder);
     } catch {
       Alert.alert("Couldn't reschedule this task.", 'Please try again.');
     } finally {
@@ -171,25 +183,6 @@ export default function TaskDetailScreen({ route, navigation }: any) {
       ]);
     } finally {
       setBreakdownLoading(false);
-    }
-  }
-
-  async function handleAddSteps(firstOnly: boolean) {
-    if (!steps?.length || !task || addingSteps) return;
-    setAddingSteps(true);
-    try {
-      const targets = firstOnly ? steps.slice(0, 1) : steps;
-      for (const step of targets) {
-        await createTask({ title: step.title, priority: task.priority });
-      }
-      Alert.alert(
-        'Steps added',
-        firstOnly ? 'The first step is now its own task.' : 'Each step is now its own task.',
-      );
-    } catch {
-      Alert.alert("Couldn't add steps", 'Please try again.');
-    } finally {
-      setAddingSteps(false);
     }
   }
 
@@ -371,30 +364,31 @@ export default function TaskDetailScreen({ route, navigation }: any) {
 
         {steps && (
           <View style={{ marginTop: 12 }}>
-            {steps.map((s, i) => (
-              <Text key={i} style={{ marginBottom: 6, color: colors.text }}>
-                ○ {s.title}
-              </Text>
-            ))}
+            {steps.map((s, i) => {
+              const prefill = suggestionToPrefill({ title: s.title });
+              return (
+                <View
+                  key={i}
+                  style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 6 }}
+                >
+                  <Text style={{ flex: 1, color: colors.text }}>
+                    ○ {s.title}
+                  </Text>
+                  {prefill ? (
+                    <TouchableOpacity
+                      onPress={() => navigation.navigate('CreateTask', { prefill })}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Create task from step: ${s.title}`}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      style={{ marginLeft: 12 }}
+                    >
+                      <Text style={{ color: colors.primary, fontWeight: '600' }}>＋ Task</Text>
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
+              );
+            })}
             <View style={{ flexDirection: 'row', gap: 12, marginTop: 8 }}>
-              <TouchableOpacity
-                onPress={() => void handleAddSteps(false)}
-                disabled={addingSteps}
-                accessibilityRole="button"
-                style={{ opacity: addingSteps ? 0.5 : 1 }}
-              >
-                <Text style={{ color: colors.primary, fontWeight: '600' }}>
-                  {addingSteps ? 'Adding…' : 'Add all steps'}
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                onPress={() => void handleAddSteps(true)}
-                disabled={addingSteps}
-                accessibilityRole="button"
-                style={{ opacity: addingSteps ? 0.5 : 1 }}
-              >
-                <Text style={{ color: colors.primary }}>Add first step</Text>
-              </TouchableOpacity>
               <TouchableOpacity
                 onPress={toggleBreakdownSpeech}
                 accessibilityRole="button"

@@ -12,7 +12,11 @@ export type ChatConversationTurn = {
   resolved_action_id: string | null;
   resolved_action_status: string | null;
 };
-export type ChatConversationDetail = ChatConversation & { messages: ChatConversationTurn[] };
+export type ChatConversationDetail = ChatConversation & {
+  messages: ChatConversationTurn[];
+  has_more: boolean;
+  next_cursor: string | null;
+};
 export type PendingChatAction = {
   id: string;
   summary: string;
@@ -21,6 +25,14 @@ export type PendingChatAction = {
   tool_name: string;
   result_title: string | null;
 };
+
+/**
+ * Chat request budget. Must stay safely above the backend's 60s Gemini
+ * generation budget (GEMINI_REQUEST_TIMEOUT_MS) plus context assembly, or
+ * the client aborts turns the server would have completed — and a same-key
+ * retry then queues behind the still-running first turn.
+ */
+export const CHAT_REQUEST_TIMEOUT_MS = 75000;
 
 export class AIClientError extends Error {
   constructor(
@@ -68,7 +80,7 @@ export async function sendChatMessage(
 ) {
   const headers = await getAuthHeader();
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 45000);
+  const timeout = setTimeout(() => controller.abort(), CHAT_REQUEST_TIMEOUT_MS);
   try {
     const response = await fetch(`${API_BASE_URL}/api/ai/chat`, {
       method: 'POST',
@@ -130,10 +142,17 @@ export async function getChatConversations(): Promise<ChatConversation[]> {
   return parseResponse(response, 'Could not load conversation history');
 }
 
-export async function getChatConversation(id: string): Promise<ChatConversationDetail> {
+export async function getChatConversation(
+  id: string,
+  options: { beforeInteractionId?: string; limit?: number } = {},
+): Promise<ChatConversationDetail> {
   const headers = await getAuthHeader();
+  const params = new URLSearchParams({ limit: String(options.limit ?? 30) });
+  if (options.beforeInteractionId) {
+    params.set('before_interaction_id', options.beforeInteractionId);
+  }
   const response = await fetch(
-    `${API_BASE_URL}/api/ai/conversations/${encodeURIComponent(id)}`,
+    `${API_BASE_URL}/api/ai/conversations/${encodeURIComponent(id)}?${params.toString()}`,
     { headers },
   );
   return parseResponse(response, 'Could not load this conversation');

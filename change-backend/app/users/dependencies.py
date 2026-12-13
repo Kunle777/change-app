@@ -10,6 +10,7 @@ from app.db_context import set_request_user
 from app.users.entitlements_models import FeatureEntitlements
 from app.users.security import decode_supabase_token
 from app.users.models import User
+from app.users.deletion import identity_was_deleted
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,11 @@ async def get_current_user(
     # Declare RLS identity before touching user tables: under row-level
     # security the profile row itself is only visible to its owner.
     await set_request_user(db, user_id)
+    if await identity_was_deleted(db, user_id):
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="This account has been deleted",
+        )
     # The entitlement rides along so policy checks below never re-query it:
     # one round trip here replaces a second users+entitlements lookup on
     # every consent-gated route.

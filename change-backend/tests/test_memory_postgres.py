@@ -4,6 +4,7 @@ import unittest
 import uuid
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -34,6 +35,7 @@ async def _as_user(db_or_conn, user_id):
     TEST_DATABASE_URL,
     "Set MEMORY_TEST_DATABASE_URL to a disposable, migrated PostgreSQL test database",
 )
+@pytest.mark.postgres_integration
 class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         if not TEST_DATABASE_NAME or "test" not in TEST_DATABASE_NAME.lower():
@@ -80,12 +82,16 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 {"user_id": self.user_id},
             )
             await conn.execute(
-                text("DELETE FROM checkins WHERE id = :source_id"),
-                {"source_id": self.source_id},
+                text("DELETE FROM memory_index_attempts WHERE user_id = :user_id"),
+                {"user_id": self.user_id},
             )
             await conn.execute(
-                text("DELETE FROM brain_dumps WHERE id = :source_id"),
-                {"source_id": self.source_id},
+                text("DELETE FROM checkins WHERE user_id = :user_id"),
+                {"user_id": self.user_id},
+            )
+            await conn.execute(
+                text("DELETE FROM brain_dumps WHERE user_id = :user_id"),
+                {"user_id": self.user_id},
             )
             await conn.execute(
                 text("DELETE FROM users WHERE id = :user_id"),
@@ -317,6 +323,48 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.memory_rows(), [])
             await self.index()
             self.assertEqual(await self.memory_rows(), [])
+
+    async def test_failed_old_source_does_not_starve_unattempted_source(self):
+        from app.db_context import RLSAwareSession, maintenance_job
+        from app.memory import indexer
+
+        source_ids = [uuid.uuid4(), uuid.uuid4()]
+        for source_id in source_ids:
+            async with self.engine.begin() as conn:
+                await _as_user(conn, self.user_id)
+                await conn.execute(
+                    text(
+                        "INSERT INTO brain_dumps (id, user_id, content) "
+                        "VALUES (:id, :user_id, :content)"
+                    ),
+                    {
+                        "id": source_id,
+                        "user_id": self.user_id,
+                        "content": "A synthetic source used to verify retry fairness.",
+                    },
+                )
+            await asyncio.sleep(0.01)
+
+        attempted = []
+
+        async def fail_indexing(*, source_type, source_id, user_id):
+            attempted.append(source_id)
+            raise RuntimeError("synthetic embedding failure")
+
+        maintenance_sessions = async_sessionmaker(
+            self.engine, expire_on_commit=False, class_=RLSAwareSession
+        )
+        with patch.object(indexer, "index_source", side_effect=fail_indexing):
+            async with maintenance_sessions() as db:
+                async with maintenance_job(
+                    db, "app.memory.tasks.sweep_memory_index_job"
+                ):
+                    first_result = await indexer.sweep_memory_index(db, limit=1)
+                    second_result = await indexer.sweep_memory_index(db, limit=1)
+
+        self.assertEqual(first_result["failed"], 1)
+        self.assertEqual(second_result["failed"], 1)
+        self.assertEqual(attempted, source_ids)
 
 
 if __name__ == "__main__":

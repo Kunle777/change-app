@@ -1,10 +1,11 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
   TouchableOpacity,
   ScrollView,
   Alert,
+  Linking,
   Modal,
   Switch,
   Platform,
@@ -17,13 +18,16 @@ import { useColors } from '../theme/colors';
 import Button from '../components/ui/Button';
 import Field from '../components/ui/Field';
 import { createTask, updateTask, getTaskById } from '../services/tasks';
+import { scheduleFailureAlert } from '../services/notifications';
 import {
   isTaskSyncedToCalendar,
   requestCalendarPermission,
   syncTaskToCalendar,
 } from '../services/calendarSync';
-import { TaskPriority, TaskRecurrence } from '../types/task';
+import { TaskPrefill, TaskPriority, TaskRecurrence } from '../types/task';
 import { getDefaultPriorityReminder } from '../services/preferences';
+import { getMasterCalendarSync } from '../services/users';
+import { buildRecurrenceRule, validateRecurrenceInput } from '../utils/recurrenceRule';
 import VoiceCaptureButton from '../components/VoiceCaptureButton';
 
 const PRIORITIES: TaskPriority[] = ['low', 'medium', 'high'];
@@ -33,13 +37,6 @@ const RECURRENCE_OPTIONS: { value: TaskRecurrence; label: string }[] = [
   { value: 'weekly', label: 'Every week' },
   { value: 'monthly', label: 'Every month' },
 ];
-
-type TaskPrefill = {
-  title: string;
-  due_date?: string;
-  time?: string;
-  priority?: string;
-};
 
 function parseDate(value?: string): Date | undefined {
   if (!value) return undefined;
@@ -103,6 +100,9 @@ export default function CreateTaskScreen({ route, navigation }: any) {
   const [showTimePicker, setShowTimePicker] = useState(false);
   const [showRecurrenceModal, setShowRecurrenceModal] = useState(false);
   const [saving, setSaving] = useState(false);
+  // Button disables on re-render, but two taps in the same frame would both
+  // fire: the ref is the actual duplicate-submission guard.
+  const saveInFlight = useRef(false);
 
   useEffect(() => {
     if (isEdit) loadExistingTask();
@@ -119,7 +119,9 @@ export default function CreateTaskScreen({ route, navigation }: any) {
       setReminderTime(task.reminder_time ? new Date(task.reminder_time) : undefined);
       setRecurrence((task.recurrence as TaskRecurrence) ?? 'none');
       setPriorityReminder(task.priority_reminder ?? false);
-      setCalendarSync(await isTaskSyncedToCalendar(task.id));
+      // The server flag is the source of truth; the local mapping is only a
+      // fallback for tasks saved before the flag existed.
+      setCalendarSync(task.calendar_sync ?? (await isTaskSyncedToCalendar(task.id)));
     } catch {
       Alert.alert("Couldn't load task", 'Please try again.');
     }
@@ -136,18 +138,32 @@ export default function CreateTaskScreen({ route, navigation }: any) {
   }
 
   async function handleSave() {
+    if (saveInFlight.current) return;
     if (!title.trim()) {
       Alert.alert('Title required', 'Give the task a title before saving.');
       return;
     }
+    const recurrenceError = validateRecurrenceInput(recurrence, dueDate);
+    if (recurrenceError) {
+      Alert.alert('Due date required', recurrenceError);
+      return;
+    }
+    // Engaged before the first await so a second tap mid-permission-prompt
+    // cannot start a duplicate save.
+    saveInFlight.current = true;
     let calendarSyncForSave = calendarSync;
-    if (calendarSyncForSave && !(await requestCalendarPermission())) {
-      calendarSyncForSave = false;
-      setCalendarSync(false);
-      Alert.alert(
-        'Calendar access needed',
-        'Allow calendar access to add and keep this task updated in your device calendar.',
-      );
+    try {
+      if (calendarSyncForSave && !(await requestCalendarPermission())) {
+        calendarSyncForSave = false;
+        setCalendarSync(false);
+        Alert.alert(
+          'Calendar access needed',
+          'Allow calendar access to add and keep this task updated in your device calendar.',
+        );
+      }
+    } catch (permissionError) {
+      saveInFlight.current = false;
+      throw permissionError;
     }
 
     setSaving(true);
@@ -175,32 +191,64 @@ export default function CreateTaskScreen({ route, navigation }: any) {
         due_date_is_all_day: Boolean(dueDateEndOfDay),
         reminder_time: reminderDateForSave?.toISOString(),
         recurrence: recurrence === 'none' ? undefined : recurrence,
+        recurrence_rule:
+          recurrence === 'none' || !dueDate
+            ? undefined
+            : buildRecurrenceRule({
+                frequency: recurrence,
+                dueDate,
+                reminderTime: reminderDateForSave,
+              }),
         priority_reminder: priorityReminder,
         calendar_sync: calendarSyncForSave,
       };
 
       let savedTask;
+      let reminderResult;
       if (isEdit) {
-        savedTask = await updateTask(taskId!, payload);
+        ({ task: savedTask, reminder: reminderResult } = await updateTask(taskId!, payload));
       } else {
-        savedTask = await createTask(payload);
+        ({ task: savedTask, reminder: reminderResult } = await createTask(payload));
       }
       taskWasSaved = true;
 
       const activeTaskId = taskId || savedTask?.id;
 
       if (activeTaskId) {
-        const calendarEventId = await syncTaskToCalendar({
-          ...savedTask,
-          id: activeTaskId,
-          calendar_sync: calendarSyncForSave,
-        });
-        if (calendarSyncForSave && !calendarEventId) {
+        // Unreadable (offline) behaves like ON here; reconcile enforces the
+        // truth on the next pass.
+        const master = await getMasterCalendarSync().catch(() => true);
+        if (calendarSyncForSave && !master) {
           Alert.alert(
-            'Task saved, not added to calendar',
-            'Add a due date or reminder time to place this task on your device calendar.',
+            'Task saved, calendar sync is off',
+            'Turn on Calendar Sync in More to add this task to your calendar.',
           );
+        } else {
+          const calendarEventId = await syncTaskToCalendar(
+            {
+              ...savedTask,
+              id: activeTaskId,
+              calendar_sync: calendarSyncForSave,
+            },
+            { master },
+          );
+          if (calendarSyncForSave && !calendarEventId) {
+            Alert.alert(
+              'Task saved, not added to calendar',
+              'Add a due date or reminder time to place this task on your device calendar.',
+            );
+          }
         }
+      }
+
+      const reminderAlert = scheduleFailureAlert(reminderResult);
+      if (reminderAlert) {
+        Alert.alert(reminderAlert.title, reminderAlert.message, [
+          ...(reminderAlert.showSettings
+            ? [{ text: 'Open settings', onPress: () => Linking.openSettings() }]
+            : []),
+          { text: 'OK' },
+        ]);
       }
 
       navigation.goBack();
@@ -210,6 +258,7 @@ export default function CreateTaskScreen({ route, navigation }: any) {
         err.message ?? 'Please try again.',
       );
     } finally {
+      saveInFlight.current = false;
       setSaving(false);
     }
   }
@@ -392,7 +441,7 @@ export default function CreateTaskScreen({ route, navigation }: any) {
             </Text>
           </View>
           <Text style={{ fontSize: 12, color: colors.textMuted, marginTop: 2 }}>
-            High-importance channel that bypasses DND settings
+            More prominent channel with sound and its own vibration pattern. Does not override Do Not Disturb
           </Text>
         </View>
         <Switch

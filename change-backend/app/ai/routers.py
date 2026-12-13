@@ -1,6 +1,6 @@
 import asyncio
 import uuid
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -17,9 +17,10 @@ from app.ai.schemas import (
     PendingActionSummary,
 )
 from app.ai import service
+from app.ai import context_service
 from app.ai import action_service
 from app.ai import gemini
-from app.memory.policy import ai_processing_allowed
+from app.memory.policy import ai_processing_allowed, lock_ai_processing_access
 from app.ai.freshness_service import effective_timezone_name
 from app.ai.prompt_builder import build_system_prompt_for_user
 from app.checkins import service as checkin_service
@@ -43,6 +44,12 @@ async def generate_tts_route(
     current_user: User = Depends(get_current_user),
 ):
     access = await ai_processing_allowed(db, current_user.id, user=current_user)
+    if not access.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="AI processing is off. Turn it on in Security & Privacy to use Gemini TTS.",
+        )
+    access = await lock_ai_processing_access(db, current_user.id)
     if not access.allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -74,75 +81,92 @@ async def chat_with_ai_route(
     request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    background_tasks: BackgroundTasks = None,
 ):
     # Capture the id up front: the failure path below rolls back, which
     # expires ORM attributes, and touching current_user.id afterwards
     # raises MissingGreenlet instead of refunding (seen live on a 503).
     user_id = current_user.id
-    try:
-        access = await ai_processing_allowed(db, user_id, user=current_user)
-        if not access.allowed:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="AI features are turned off for this account",
-            )
-        replay = await service.get_idempotent_chat_response(
-            db, user_id, payload.idempotency_key
-        )
-        if replay is not None:
-            return replay
-        if not await service.consume_usage(db, user_id):
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Daily AI limit reached",
-            )
+    async with service.idempotency_lock(db, user_id, payload.idempotency_key):
         try:
-            response = await service.handle_chat(
-                db,
-                current_user,
-                payload.message,
-                payload.conversation_id,
-                current_user.last_active_timezone,
-                payload.idempotency_key,
-                request_id=request.state.request_id,
+            access = await ai_processing_allowed(db, user_id, user=current_user)
+            if not access.allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="AI features are turned off for this account",
+                )
+            replay = await service.get_idempotent_chat_response(
+                db, user_id, payload.idempotency_key
             )
-        except Exception:
-            try:
-                await db.rollback()
-            except Exception:
-                pass
-            try:
-                await service.refund_usage(db, user_id)
-            except Exception:
-                logger.exception(
-                    "AI usage refund failed request_id=%s",
-                    request.state.request_id,
+            if replay is not None:
+                if replay.conversation_id is not None and background_tasks is not None:
+                    background_tasks.add_task(
+                        context_service.update_conversation_summary,
+                        user_id,
+                        replay.conversation_id,
+                    )
+                return replay
+            if not await service.consume_usage(db, user_id):
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Daily AI limit reached",
                 )
+            try:
+                response = await service.handle_chat(
+                    db,
+                    current_user,
+                    payload.message,
+                    payload.conversation_id,
+                    current_user.last_active_timezone,
+                    payload.idempotency_key,
+                    request_id=request.state.request_id,
+                )
+            except Exception:
+                try:
+                    await db.rollback()
+                except Exception:
+                    logger.exception(
+                        "AI chat rollback failed request_id=%s",
+                        request.state.request_id,
+                    )
+                try:
+                    await service.refund_usage(db, user_id)
+                except Exception:
+                    logger.exception(
+                        "AI usage refund failed request_id=%s",
+                        request.state.request_id,
+                    )
+                raise
+            if response.idempotent_replay:
+                # Defensive: the request lock normally makes this path unreachable.
+                try:
+                    await service.refund_usage(db, user_id)
+                except Exception:
+                    logger.exception(
+                        "AI usage refund failed request_id=%s",
+                        request.state.request_id,
+                    )
+            if response.conversation_id is not None and background_tasks is not None:
+                background_tasks.add_task(
+                    context_service.update_conversation_summary,
+                    user_id,
+                    response.conversation_id,
+                )
+            return response
+        except (AIRequestError, HTTPException):
             raise
-        if response.idempotent_replay:
-            # A concurrent duplicate already counted this request.
-            try:
-                await service.refund_usage(db, user_id)
-            except Exception:
-                logger.exception(
-                    "AI usage refund failed request_id=%s",
-                    request.state.request_id,
-                )
-        return response
-    except (AIRequestError, HTTPException):
-        raise
-    except ValueError as error:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
-    except LookupError as error:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error)) from error
-    except Exception as error:
-        failure = classify_ai_failure(error)
-        logger.error(
-            "AI route failed category=%s request_id=%s",
-            failure.code,
-            request.state.request_id,
-        )
-        raise AIRequestError(failure, request.state.request_id) from error
+        except ValueError as error:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
+        except LookupError as error:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error)) from error
+        except Exception as error:
+            failure = classify_ai_failure(error)
+            logger.error(
+                "AI route failed category=%s request_id=%s",
+                failure.code,
+                request.state.request_id,
+            )
+            raise AIRequestError(failure, request.state.request_id) from error
 
 
 @router.get("/conversations", response_model=list[ConversationSummary])
@@ -156,10 +180,18 @@ async def list_conversations_route(
 @router.get("/conversations/{conversation_id}", response_model=ConversationDetail)
 async def get_conversation_route(
     conversation_id: uuid.UUID,
+    limit: int = Query(30, ge=1, le=100),
+    before_interaction_id: uuid.UUID | None = Query(None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    conversation = await service.get_conversation(db, current_user.id, conversation_id)
+    conversation = await service.get_conversation(
+        db,
+        current_user.id,
+        conversation_id,
+        limit=limit,
+        before_interaction_id=before_interaction_id,
+    )
     if conversation is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
     return conversation
@@ -250,6 +282,12 @@ async def evening_summary_route(
                     "Use only the supplied check-in status and recent activity."
                 ),
             )
+            access = await lock_ai_processing_access(db, current_user.id)
+            if not access.allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="AI features are turned off for this account",
+                )
             summary = service.sanitize_assistant_response(
                 await asyncio.to_thread(
                     gemini.generate_response,

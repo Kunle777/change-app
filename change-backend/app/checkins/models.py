@@ -7,7 +7,7 @@ from sqlalchemy import Enum as SQLEnum, ForeignKey, Text, DateTime, text
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.dialects.postgresql import UUID
 
-from app.database import Base
+from app.db_base import Base
 from app.users.models import User
 
 class CheckInType(str, enum.Enum):

@@ -8,7 +8,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.db_context import set_request_user
-from app.users.deletion import delete_user_account
+from app.users.deletion import (
+    delete_user_account,
+    identity_was_deleted,
+    lock_identity_lifecycle,
+)
 from app.users.models import User
 from app.users.dependencies import get_current_user
 from app.users.security import decode_supabase_token
@@ -31,6 +35,10 @@ class FcmTokenUpdate(BaseModel):
 
 
 class ToggleCheckinsRequest(BaseModel):
+    enabled: bool
+
+
+class ToggleCalendarSyncRequest(BaseModel):
     enabled: bool
 
 
@@ -97,6 +105,17 @@ async def toggle_checkins(
     return {"checkins_enabled": current_user.checkins_enabled}
 
 
+@router.patch("/auth/me/calendar-sync")
+async def toggle_calendar_sync(
+    payload: ToggleCalendarSyncRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    current_user.calendar_sync_enabled = payload.enabled
+    await db.commit()
+    return {"calendar_sync_enabled": current_user.calendar_sync_enabled}
+
+
 @router.patch("/users/country", response_model=EntitlementsResponse)
 async def update_country(
     payload: CountryUpdate,
@@ -150,6 +169,12 @@ async def ensure_my_profile(
             headers={"WWW-Authenticate": "Bearer"},
         )
     await set_request_user(db, user_id)
+    await lock_identity_lifecycle(db, user_id)
+    if await identity_was_deleted(db, user_id):
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="This account has been deleted",
+        )
     name = (payload.first_name or "").strip()[:100] or None
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
@@ -164,6 +189,12 @@ async def ensure_my_profile(
         await db.commit()
     except IntegrityError:
         await db.rollback()
+        await lock_identity_lifecycle(db, user_id)
+        if await identity_was_deleted(db, user_id):
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail="This account has been deleted",
+            )
         result = await db.execute(select(User).where(User.id == user_id))
         user = result.scalar_one_or_none()
         if user is None:
@@ -182,11 +213,9 @@ async def delete_my_account(
     """Delete the caller's account and all application data.
 
     Uses token authentication instead of get_current_user so a repeated
-    request after successful deletion still reports success instead of
-    404. The Supabase Auth identity itself is retained: removing it
-    needs a service-role key the backend does not hold. Outstanding
-    tokens stop working because profile lookup fails; the client must
-    sign out locally and cancel its scheduled notifications.
+    request can retry Supabase Auth identity removal after application data
+    has been deleted. A persistent tombstone blocks profile recreation;
+    the client must sign out locally and cancel scheduled notifications.
     """
     if not credentials:
         raise HTTPException(

@@ -122,6 +122,7 @@ async def search_by_vector(
     source_types: Iterable[str] | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
+    exclude_conversation_id: uuid.UUID | None = None,
 ) -> list[dict]:
     if not 1 <= k <= 100:
         raise ValueError("k must be between 1 and 100")
@@ -137,6 +138,12 @@ async def search_by_vector(
     if until:
         clauses.append("source_created_at < :until")
         params["until"] = until
+    if exclude_conversation_id is not None:
+        clauses.append(
+            "NOT (source_type = 'conversation_user' AND source_id IN "
+            "(SELECT id FROM ai_interactions WHERE conversation_id = :exclude_conversation_id))"
+        )
+        params["exclude_conversation_id"] = exclude_conversation_id
     sql = text(f"""
         SELECT id, source_type, source_id, chunk_index, content, source_created_at,
                1 - (embedding <=> CAST(CAST(:q AS text) AS vector)) AS similarity
@@ -152,9 +159,11 @@ async def search_by_vector(
 async def search_chunks(db: AsyncSession, *, user_id: uuid.UUID, query: str,
                         k: int = 5, source_types: Iterable[str] | None = None,
                         since: datetime | None = None,
-                        until: datetime | None = None) -> list[dict]:
+                        until: datetime | None = None,
+                        exclude_conversation_id: uuid.UUID | None = None) -> list[dict]:
     if not 1 <= k <= 100:
         raise ValueError("k must be between 1 and 100")
     [qvec] = await embed_texts([query], task_type="RETRIEVAL_QUERY")
     return await search_by_vector(db, user_id=user_id, vector=qvec, k=k,
-                                  source_types=source_types, since=since, until=until)
+                                  source_types=source_types, since=since, until=until,
+                                  exclude_conversation_id=exclude_conversation_id)

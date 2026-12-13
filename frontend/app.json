@@ -60,7 +60,14 @@
       "expo-secure-store",
       "expo-web-browser",
       "expo-localization",
-      "expo-status-bar"
+      "expo-status-bar",
+      [
+        "expo-calendar",
+        {
+          "calendarPermission": "Allow Elvyn to add and update your tasks in your calendars.",
+          "remindersPermission": false
+        }
+      ]
     ],
     "experiments": {
       "reactCompiler": true

@@ -1,5 +1,6 @@
 import { getAuthHeader } from './supabase';
 import { API_BASE_URL, fetchWithTimeout } from './api';
+import { reconcileNotifications } from './notifications';
 import type { BrainDump, ParsedTaskSuggestion } from '../types/brainDump';
 import type { Task } from '../types/task';
 export type { ParsedTaskSuggestion } from '../types/brainDump';
@@ -60,11 +61,17 @@ export async function convertBrainDump(
   id: string,
   suggestions: ParsedTaskSuggestion[],
 ): Promise<Task[]> {
-  return requestJson(`/api/braindump/${id}/convert`, {
+  const tasks: Task[] = await requestJson(`/api/braindump/${id}/convert`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ suggestions }),
   });
+  // Converted tasks are created server-side, so no local schedule ran for
+  // them. Reconcile against authoritative state (deduplicated); failures are
+  // logged inside reconcile and retried on the next foreground sync. This
+  // never blocks the convert result.
+  void reconcileNotifications().catch(() => {});
+  return tasks;
 }
 
 export async function parseDump(id: string): Promise<ParsedTaskSuggestion | null> {

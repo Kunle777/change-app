@@ -26,6 +26,9 @@ export default function LoginScreen({ navigation }: Props) {
   const [formError, setFormError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
+  // Ref-based duplicate-tap guard: state alone cannot stop two taps that
+  // both read `busy === false` before either re-renders.
+  const busyRef = useRef(false);
 
   async function goNext() {
     navigation.replace('MainTabs');
@@ -38,6 +41,8 @@ export default function LoginScreen({ navigation }: Props) {
     setEmailError(eErr);
     setPasswordError(pErr);
     if (eErr || pErr) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
 
     setLoading(true);
     try {
@@ -47,11 +52,14 @@ export default function LoginScreen({ navigation }: Props) {
     } catch (err) {
       setFormError(friendlyAuthError(err));
     } finally {
+      busyRef.current = false;
       setLoading(false);
     }
   }
 
   async function handleGoogle() {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setFormError(null);
     setGoogleLoading(true);
     try {
@@ -60,6 +68,7 @@ export default function LoginScreen({ navigation }: Props) {
     } catch (err) {
       Alert.alert('Google sign-in', friendlyAuthError(err));
     } finally {
+      busyRef.current = false;
       setGoogleLoading(false);
     }
   }

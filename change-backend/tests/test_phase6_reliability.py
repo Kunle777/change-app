@@ -23,6 +23,8 @@ from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 os.environ.setdefault(
     "DATABASE_URL",
     "postgresql+asyncpg://test:test@127.0.0.1:5432/change_app_test",
@@ -70,6 +72,46 @@ class FakeSession:
         self.execute = AsyncMock(return_value=FakeResult(result))
         self.commit = AsyncMock()
         self.rollback = AsyncMock()
+        self.bind = FakeBind()
+
+
+class FakeConnection:
+    def __init__(self):
+        self.statements = []
+        self.active_transaction = False
+        self.commit = AsyncMock()
+        self.rollback = AsyncMock(side_effect=self._rollback)
+        self.invalidate = AsyncMock()
+
+    def _rollback(self):
+        self.active_transaction = False
+
+    def in_transaction(self):
+        return self.active_transaction
+
+    async def execute(self, statement, params=None):
+        self.active_transaction = True
+        self.statements.append((statement, params or {}))
+        return SimpleNamespace(scalar_one=lambda: True)
+
+
+class FakeConnectionContext:
+    def __init__(self, connection):
+        self.connection = connection
+
+    async def __aenter__(self):
+        return self.connection
+
+    async def __aexit__(self, *_):
+        return False
+
+
+class FakeBind:
+    def __init__(self):
+        self.connection = FakeConnection()
+
+    def connect(self):
+        return FakeConnectionContext(self.connection)
 
 
 def _compiled(statement):
@@ -155,7 +197,7 @@ class UsageAccountingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class IdempotencyLockTests(unittest.IsolatedAsyncioTestCase):
-    async def test_lock_and_unlock_bracket_inner_chat(self):
+    async def test_transaction_lock_brackets_inner_chat_on_same_connection(self):
         db = FakeSession()
         user = SimpleNamespace(id=uuid.uuid4())
         key = uuid.uuid4()
@@ -169,11 +211,13 @@ class IdempotencyLockTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIs(result, sentinel)
         inner.assert_awaited_once()
-        self.assertEqual(db.execute.await_count, 2)
-        first, second = db.execute.await_args_list
-        self.assertIn("PG_ADVISORY_LOCK", str(first.args[0]).upper())
-        self.assertIn("PG_ADVISORY_UNLOCK", str(second.args[0]).upper())
-        self.assertEqual(first.args[1]["lock_id"], second.args[1]["lock_id"])
+        connection = db.bind.connection
+        self.assertEqual(len(connection.statements), 1)
+        statement, params = connection.statements[0]
+        self.assertIn("PG_ADVISORY_XACT_LOCK", str(statement).upper())
+        self.assertEqual(params["lock_id"], ai_service._idempotency_lock_id(user.id, key))
+        connection.rollback.assert_awaited_once()
+        self.assertFalse(connection.active_transaction)
 
     async def test_unlock_runs_when_inner_chat_raises(self):
         db = FakeSession()
@@ -187,11 +231,12 @@ class IdempotencyLockTests(unittest.IsolatedAsyncioTestCase):
                     idempotency_key=uuid.uuid4(),
                 )
         self.assertIs(raised.exception, boom)
-        self.assertEqual(db.execute.await_count, 2)
+        self.assertEqual(len(db.bind.connection.statements), 1)
         self.assertIn(
-            "PG_ADVISORY_UNLOCK",
-            str(db.execute.await_args_list[1].args[0]).upper(),
+            "PG_ADVISORY_XACT_LOCK",
+            str(db.bind.connection.statements[0][0]).upper(),
         )
+        db.bind.connection.rollback.assert_awaited_once()
 
     async def test_no_lock_without_idempotency_key(self):
         db = FakeSession()
@@ -300,6 +345,10 @@ class TimeoutTests(unittest.IsolatedAsyncioTestCase):
             "build_system_prompt_for_user",
             new=AsyncMock(return_value=("prompt", None)),
         ), patch.object(
+            tasks_service,
+            "lock_ai_processing_access",
+            new=AsyncMock(return_value=SimpleNamespace(allowed=True, reason="ok")),
+        ), patch.object(
             tasks_service.gemini,
             "generate_structured",
             new=MagicMock(side_effect=fake_generate),
@@ -317,6 +366,7 @@ class TimeoutTests(unittest.IsolatedAsyncioTestCase):
     PHASE6_TEST_DATABASE_URL,
     "Set PHASE6_TEST_DATABASE_URL to a disposable, migrated PostgreSQL test database",
 )
+@pytest.mark.postgres_integration
 class LiveConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         db_name = make_url(PHASE6_TEST_DATABASE_URL).database or ""
@@ -353,32 +403,112 @@ class LiveConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     async def test_lock_serializes_concurrent_same_key_holders(self):
         user_id, key = uuid.uuid4(), uuid.uuid4()
         first, second, other = self.mk(), self.mk(), self.mk()
+        acquired = asyncio.Event()
+
+        async def hold_second():
+            async with ai_service.idempotency_lock(second, user_id, key):
+                acquired.set()
+
         try:
-            await ai_service.acquire_idempotency_lock(first, user_id, key)
-            loop = asyncio.get_running_loop()
-            started = loop.time()
-            contender = asyncio.create_task(
-                ai_service.acquire_idempotency_lock(second, user_id, key)
-            )
-            await asyncio.sleep(1)
-            self.assertFalse(
-                contender.done(),
-                "second holder must block while the first holds the lock",
-            )
-            other_key = uuid.uuid4()
-            await asyncio.wait_for(
-                ai_service.acquire_idempotency_lock(other, user_id, other_key),
-                timeout=10,
-            )
-            await ai_service.release_idempotency_lock(other, user_id, other_key)
-            await ai_service.release_idempotency_lock(first, user_id, key)
-            await asyncio.wait_for(contender, timeout=10)
-            self.assertGreaterEqual(loop.time() - started, 1.0)
-            await ai_service.release_idempotency_lock(second, user_id, key)
+            async with ai_service.idempotency_lock(first, user_id, key):
+                contender = asyncio.create_task(hold_second())
+                await asyncio.sleep(1)
+                self.assertFalse(
+                    acquired.is_set(),
+                    "second holder must block while the first holds the lock",
+                )
+                other_key = uuid.uuid4()
+                async with asyncio.timeout(10):
+                    async with ai_service.idempotency_lock(other, user_id, other_key):
+                        pass
+            async with asyncio.timeout(10):
+                await contender
+            self.assertTrue(acquired.is_set())
         finally:
             await first.close()
             await second.close()
             await other.close()
+
+    async def test_duplicate_chat_key_consumes_quota_once(self):
+        from starlette.requests import Request
+
+        from app.ai.schemas import ChatRequest, ChatResponse
+        from app.memory.policy import MemoryAccess
+
+        user_id, key = uuid.uuid4(), uuid.uuid4()
+        user = SimpleNamespace(
+            id=user_id,
+            ai_processing_enabled=True,
+            feature_ai_enabled=True,
+            last_active_timezone="UTC",
+        )
+        state = {"completed": False}
+        consumed = AsyncMock(return_value=True)
+
+        async def replay_result(*_args, **_kwargs):
+            if state["completed"]:
+                return ChatResponse(
+                    intent="conversation",
+                    message="complete",
+                    idempotent_replay=True,
+                )
+            return None
+
+        async def generate_response(*_args, **_kwargs):
+            await asyncio.sleep(0.05)
+            state["completed"] = True
+            return ChatResponse(intent="conversation", message="complete")
+
+        def make_request():
+            return Request(
+                {
+                    "type": "http",
+                    "http_version": "1.1",
+                    "method": "POST",
+                    "scheme": "http",
+                    "path": "/api/ai/chat",
+                    "raw_path": b"/api/ai/chat",
+                    "query_string": b"",
+                    "headers": [],
+                    "client": ("127.0.0.1", 1),
+                    "server": ("test", 80),
+                    "state": {"request_id": str(uuid.uuid4())},
+                }
+            )
+
+        async def send():
+            async with self.mk() as session:
+                return await ai_routers.chat_with_ai_route(
+                    ChatRequest(message="synthetic", idempotency_key=key),
+                    make_request(),
+                    db=session,
+                    current_user=user,
+                )
+
+        with patch.object(
+            ai_routers,
+            "ai_processing_allowed",
+            new=AsyncMock(return_value=MemoryAccess(True, "ok")),
+        ), patch.object(
+            ai_service,
+            "get_idempotent_chat_response",
+            new=AsyncMock(side_effect=replay_result),
+        ), patch.object(
+            ai_service, "consume_usage", new=consumed
+        ), patch.object(
+            ai_service,
+            "handle_chat",
+            new=AsyncMock(side_effect=generate_response),
+        ):
+            responses = await asyncio.gather(send(), send())
+
+        self.assertEqual(consumed.await_count, 1)
+        self.assertEqual(
+            sum(response.idempotent_replay for response in responses), 1
+        )
+        self.assertEqual(
+            sum(response.message == "complete" for response in responses), 2
+        )
 
     async def test_concurrent_consume_at_cap_admits_exactly_one(self):
         temp_user = uuid.uuid4()

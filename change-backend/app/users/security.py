@@ -1,16 +1,30 @@
 import os
 
 import jwt as pyjwt
-from dotenv import load_dotenv
 from jwt import PyJWKClient
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from passlib.context import CryptContext
 
+from app.db_config import load_database_environment
 
-load_dotenv()
+load_database_environment()
 
-limiter = Limiter(key_func=get_remote_address)
+
+def rate_limit_storage_uri() -> str | None:
+    return os.getenv("RATE_LIMIT_STORAGE_URI") or os.getenv("REDIS_URL")
+
+
+_rate_limit_storage_uri = rate_limit_storage_uri()
+limiter = Limiter(
+    key_func=get_remote_address,
+    key_prefix="elvyn:api:",
+    **(
+        {"storage_uri": _rate_limit_storage_uri}
+        if _rate_limit_storage_uri
+        else {}
+    ),
+)
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "https://jcflmvahszgqikxtnuwn.supabase.co").rstrip("/")

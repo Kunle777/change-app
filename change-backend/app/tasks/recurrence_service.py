@@ -36,7 +36,11 @@ def _occurrence_dates(series: TaskSeries, first_date: date, last_date: date):
             current = cursor
             while current <= last_date:
                 elapsed_weeks = ((current - week_anchor).days // 7)
-                if elapsed_weeks >= 0 and elapsed_weeks % every == 0:
+                if (
+                    elapsed_weeks >= 0
+                    and elapsed_weeks % every == 0
+                    and current.weekday() in selected_days
+                ):
                     yield current
                 current += timedelta(days=1)
         for weekly_date in weekly_dates():
@@ -118,6 +122,7 @@ async def generate_recurring_task_occurrences(
                 recurrence=series.frequency,
                 series_id=series.id,
                 occurrence_date=occurrence_date,
+                calendar_sync=series.calendar_sync,
             )
             db.add(task)
             await db.flush()

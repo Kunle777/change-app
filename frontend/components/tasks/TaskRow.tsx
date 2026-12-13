@@ -15,6 +15,9 @@ interface TaskRowProps {
   onToggleComplete: () => void;
   onMore: () => void;
   textVariant?: TypographyVariant;
+  /** Optional compact trailing action, e.g. Schedule on unscheduled rows. */
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 interface TaskRowTextProps extends TextProps {
@@ -35,7 +38,7 @@ function TaskRowText({ variant, style, children, ...props }: TaskRowTextProps) {
   );
 }
 
-export default function TaskRow({ task, onPress, onToggleComplete, onMore, textVariant }: TaskRowProps) {
+export default function TaskRow({ task, onPress, onToggleComplete, onMore, textVariant, actionLabel, onAction }: TaskRowProps) {
   const colors = useColors();
   const priorityColors: Record<string, string> = {
     low: colors.success,
@@ -174,6 +177,30 @@ export default function TaskRow({ task, onPress, onToggleComplete, onMore, textV
           )}
         </View>
       </View>
+
+      {actionLabel && onAction && (
+        <TouchableOpacity
+          onPress={onAction}
+          accessibilityRole={textVariant ? 'button' : undefined}
+          accessibilityLabel={textVariant ? `${actionLabel}: ${task.title}` : undefined}
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          style={{
+            borderWidth: 1,
+            borderColor: colors.primary,
+            borderRadius: 999,
+            paddingHorizontal: 12,
+            paddingVertical: 6,
+            marginRight: 4,
+          }}
+        >
+          <TaskRowText
+            variant={textVariant ? 'body' : undefined}
+            style={[textVariant ? null : { fontSize: 12 }, { color: colors.primary, fontWeight: '600' }]}
+          >
+            {actionLabel}
+          </TaskRowText>
+        </TouchableOpacity>
+      )}
 
       <TouchableOpacity
         onPress={onMore}

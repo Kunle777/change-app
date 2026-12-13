@@ -4,13 +4,14 @@ import { formatClock } from './chatFormat';
 
 /** Terminal statuses that close a proposal (no further action possible). */
 const TERMINAL_STATUSES = new Set([
-  'created', 'updated', 'cancelled', 'rejected', 'expired', 'stale', 'error',
+  'created', 'updated', 'cancelled', 'completed', 'rejected', 'expired', 'stale', 'error',
 ]);
 
 const RESOLVED_CARD_LABEL: Record<string, string> = {
   created: 'Added',
   updated: 'Updated',
   cancelled: 'Cancelled',
+  completed: 'Completed',
   rejected: 'Not changed',
   expired: 'Expired — ask me again',
   stale: 'Out of date — ask me again',
@@ -55,6 +56,8 @@ export function outcomeText(
       return `Done. I updated${title ? ` "${title}"` : ' the task'}.`;
     case 'cancelled':
       return `Done. I cancelled${title ? ` "${title}"` : ' the task'}.`;
+    case 'completed':
+      return `Done. I marked${title ? ` "${title}"` : ' the task'} as completed.`;
     case 'rejected':
       return 'No problem. Nothing was changed.';
     case 'expired':
@@ -95,6 +98,33 @@ function proposalSummary(
 }
 
 /**
+ * A failed turn kept locally so its retry bubble survives switching
+ * conversations. Re-attached only to its own conversation, never mixed
+ * into another one.
+ */
+export type FailedTurnStash = {
+  user: ChatMessage;
+  failed: ChatMessage;
+};
+
+/**
+ * Drop stashed failures whose question already appears among restored user
+ * messages: the turn either persisted despite the client error
+ * (timeout-after-commit) or the user re-sent and got an answer. Keeping
+ * those retries would only send duplicate turns.
+ */
+export function pruneStaleLocalOnly(
+  stash: FailedTurnStash[],
+  mapped: ChatMessage[],
+): FailedTurnStash[] {
+  if (stash.length === 0) return stash;
+  const answered = new Set(
+    mapped.filter((message) => message.role === 'user').map((message) => message.text),
+  );
+  return stash.filter((entry) => !answered.has(entry.user.text));
+}
+
+/**
  * Map a restored conversation to chat bubbles. Card state always derives
  * from the authoritative pending list; resolved proposals get the same
  * outcome bubble the live flow pushed, so history survives restoration.
@@ -132,6 +162,8 @@ export function mapConversationMessages(
       pendingActionSummary: proposalSummary(pending, status),
       pendingActionKind: pending?.tool_name ?? null,
       pendingActionStatus: status,
+      resolvedActionId: turn.resolved_action_id ?? undefined,
+      resolvedActionStatus: turn.resolved_action_status ?? undefined,
     });
   }
   for (const turn of detail.messages) {

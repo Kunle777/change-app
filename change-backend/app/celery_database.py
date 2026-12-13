@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from app.database import DATABASE_URL
+from app.database import DATABASE_URL, ENGINE_CONNECT_ARGS
 from app.db_context import RLSAwareSession, maintenance_job
 
 
@@ -22,7 +22,7 @@ async def celery_db_session() -> AsyncIterator[AsyncSession]:
     engine = create_async_engine(
         DATABASE_URL,
         poolclass=NullPool,
-        connect_args={"statement_cache_size": 0},
+        connect_args=ENGINE_CONNECT_ARGS,
     )
     factory = async_sessionmaker(engine, expire_on_commit=False, class_=RLSAwareSession)
     try:

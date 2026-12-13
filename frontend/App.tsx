@@ -7,12 +7,17 @@ import { ThemeProvider, useTheme } from './contexts/ThemeContext';
 import { useColors } from './theme/colors';
 import { supabase } from './services/supabase';
 import { clearTaskReminders, reconcileNotifications } from './services/notifications';
+import { reconcileCalendarEvents } from './services/calendarSync';
 import * as Notifications from 'expo-notifications';
 import { recordTaskEvent } from './services/taskEvents';
 import { recordDailyActivity } from './services/activity';
 import { ensureProfile, resetProfileSync } from './services/users';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { StatusBar } from 'expo-status-bar';
+import { installSecureRandom } from './utils/secureRandom';
+
+// Verified randomness for PKCE before anything can initiate auth.
+installSecureRandom();
 
 
 function DeepLinkHandler() {
@@ -76,6 +81,7 @@ function AppContent() {
       }
       if (Platform.OS !== 'web' && !error && data.session) {
         await reconcileNotifications();
+        await reconcileCalendarEvents();
         void recordDailyActivity().catch((activityError) =>
           console.warn('Could not record daily activity', activityError),
         );

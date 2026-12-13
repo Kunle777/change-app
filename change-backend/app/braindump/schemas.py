@@ -35,7 +35,7 @@ class SuggestedRecurrenceRule(BaseModel):
 
 
 class BrainDumpCreate(BaseModel):
-    content: str
+    content: str = Field(max_length=1000)
     source: Literal["text", "voice"] = "text"
 
 

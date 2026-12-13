@@ -4,7 +4,7 @@ from sqlalchemy import ForeignKey, Text, DateTime, text
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.dialects.postgresql import UUID
 
-from app.database import Base
+from app.db_base import Base
 
 
 class Win(Base):

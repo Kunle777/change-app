@@ -4,6 +4,7 @@ import re
 import uuid
 from datetime import date, datetime, time, timezone
 from zoneinfo import ZoneInfo
+from fastapi import HTTPException, status
 
 from sqlalchemy import and_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,6 +23,7 @@ from app.memory.tasks import enqueue_memory_source_index
 from app.tasks.models import PriorityEnum, Task, TaskEventType, TaskSeries
 from app.tasks.schemas import TaskCreate
 from app.tasks.task_event_service import log_task_event
+from app.memory.policy import lock_ai_processing_access
 
 
 async def create_brain_dump(db: AsyncSession, brain_dump: BrainDumpCreate, user_id: uuid.UUID):
@@ -152,6 +154,12 @@ async def parse_dump(
             "date. Return [] if there are no actionable tasks. Do not invent tasks."
         ),
     )
+    access = await lock_ai_processing_access(db, user_id)
+    if not access.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="AI features are turned off for this account",
+        )
     try:
         raw = await asyncio.to_thread(
             gemini.generate_response,

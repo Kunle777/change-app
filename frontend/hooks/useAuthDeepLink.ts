@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import * as Linking from 'expo-linking';
-import { supabase } from '../services/supabase';
+import { supabase, supabasePkce } from '../services/supabase';
+import { assertRecoveryCallbackPrefix, parseRecoveryLink } from '../utils/recoveryLink';
 
 /**
- * Password-recovery deep links (elvyn://reset-password#access_token=...&type=recovery).
+ * Password-recovery deep links (elvyn://reset-password?code=...).
  *
  * Listening starts once at module level, not inside a screen, so a link that
  * arrives before the navigator has mounted is not lost. The result waits in
@@ -25,27 +26,46 @@ function publish(link: RecoveryLink) {
 
 async function handleUrl(url: string | null) {
   if (!url || url === lastUrl) return;
+  // Exact callback path: a substring match would also accept lookalike
+  // hosts or paths that merely mention recovery.
+  try {
+    assertRecoveryCallbackPrefix(url);
+  } catch {
+    return;
+  }
   const hashIndex = url.indexOf('#');
   const queryIndex = url.indexOf('?');
   const raw = hashIndex >= 0 ? url.slice(hashIndex + 1) : queryIndex >= 0 ? url.slice(queryIndex + 1) : '';
-  if (!raw || !url.includes('reset-password')) return;
+  if (!raw) return;
 
-  const params = new URLSearchParams(raw);
-  const errorCode = params.get('error_code') ?? params.get('error');
+  const errorCode = new URLSearchParams(raw).get('error_code') ?? new URLSearchParams(raw).get('error');
   if (errorCode) {
     lastUrl = url;
     publish({ error: EXPIRED });
     return;
   }
 
-  const access_token = params.get('access_token');
-  const refresh_token = params.get('refresh_token');
-  if (params.get('type') !== 'recovery' || !access_token || !refresh_token) return;
+  const parsed = parseRecoveryLink(url);
+  if (!parsed) return;
 
   lastUrl = url;
+  if (parsed.kind === 'legacy') {
+    // Pre-migration implicit links are dead-ended, never honoured: tokens
+    // from a URL are exactly what PKCE was adopted to stop trusting.
+    publish({ error: EXPIRED });
+    return;
+  }
   try {
-    const { error } = await supabase.auth.setSession({ access_token, refresh_token });
-    publish(error ? { error: EXPIRED } : {});
+    const { data, error } = await supabasePkce.auth.exchangeCodeForSession(parsed.code);
+    if (error || !data.session) {
+      publish({ error: EXPIRED });
+      return;
+    }
+    const { error: adoptError } = await supabase.auth.setSession({
+      access_token: data.session.access_token,
+      refresh_token: data.session.refresh_token,
+    });
+    publish(adoptError ? { error: EXPIRED } : {});
   } catch {
     publish({ error: EXPIRED });
   }
@@ -58,6 +78,11 @@ function start() {
   Linking.addEventListener('url', (event) => { void handleUrl(event.url); });
 }
 start();
+
+/** True while an unhandled recovery link is waiting for the navigator. */
+export function hasPendingRecoveryLink(): boolean {
+  return pending !== null;
+}
 
 export function useAuthDeepLink() {
   const [link, setLink] = useState<RecoveryLink | null>(pending);

@@ -38,6 +38,34 @@ export const supabase = createClient(
   },
 );
 
+/**
+ * PKCE-only client for browser and email-link flows (Google OAuth, password
+ * recovery). Callbacks carry an authorization code that is useless without
+ * the SecureStore-held verifier, so an intercepted or crafted callback
+ * cannot mint a session.
+ *
+ * persistSession MUST stay true: with false, supabase-js ignores this
+ * storage entirely and keeps the verifier in process memory — dead on
+ * arrival after any process kill (browser OAuth on low-RAM devices, or any
+ * emailed recovery link tapped later). The exchange therefore also writes
+ * the session to the shared keys; the handoff setSession right after
+ * writes the identical values to the main client, which stays the single
+ * notifier. No timers or listeners: autoRefreshToken is false.
+ */
+export const supabasePkce = createClient(
+  supabaseUrl,
+  supabaseAnonKey,
+  {
+    auth: {
+      storage: Platform.OS === 'web' ? LocalStorageAdapter : ExpoSecureStoreAdapter,
+      autoRefreshToken: false,
+      persistSession: true,
+      detectSessionInUrl: false,
+      flowType: 'pkce',
+    },
+  },
+);
+
 let refreshPromise: ReturnType<typeof supabase.auth.refreshSession> | null = null;
 
 export async function getAuthHeader(

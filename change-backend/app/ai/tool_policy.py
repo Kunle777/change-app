@@ -25,6 +25,13 @@ class ToolDecision:
 
 
 _DELETE_ACTION = re.compile(r"\b(cancel|delete|remove)\b", re.I)
+_COMPLETE_ACTION = re.compile(
+    r"\bmark(?:ed|ing)?\b.{0,30}\b(done|complete[d]?|finished)\b"
+    r"|\bcheck(?:ed|ing)?\s+off\b"
+    r"|\b(?:i(?:'ve| have)?\s+)?(?:finished|completed)\b"
+    r"|\bi(?:'m| am)\s+done with\b",
+    re.I,
+)
 _UPDATE_ACTION = re.compile(
     r"\b(reschedule|move|push back|change|update|postpone|"
     r"set .*priority|change .*priority|mark .*priority)\b",
@@ -39,6 +46,8 @@ _CREATE_ACTION = re.compile(
 def _tools_for_action(message: str) -> frozenset[str]:
     if _DELETE_ACTION.search(message):
         return frozenset({"delete_task"})
+    if _COMPLETE_ACTION.search(message):
+        return frozenset({"complete_task"})
     if _UPDATE_ACTION.search(message):
         return frozenset({"update_task"})
     if _CREATE_ACTION.search(message):

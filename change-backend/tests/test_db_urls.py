@@ -1,5 +1,8 @@
 import os
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault(
@@ -8,6 +11,7 @@ os.environ.setdefault(
 )
 
 from app.database import get_database_url, get_migration_url  # noqa: E402
+from app.db_config import alembic_url_for_config  # noqa: E402
 
 
 class DatabaseUrlTests(unittest.TestCase):
@@ -34,17 +38,58 @@ class DatabaseUrlTests(unittest.TestCase):
                 get_migration_url(), "postgresql://owner@localhost/x"
             )
 
-    def test_migration_url_falls_back_to_single_url(self):
+    def test_migration_url_allows_explicit_shared_role(self):
         with patch.dict(os.environ, {}, clear=True):
             os.environ["DATABASE_URL"] = "postgresql://app@localhost/x"
+            os.environ["SUPABASE_DB_URL"] = "postgresql://app@localhost/x"
             self.assertEqual(
                 get_migration_url(), "postgresql://app@localhost/x"
             )
+
+    def test_migration_url_never_falls_back_to_runtime_role(self):
+        with patch.dict(os.environ, {}, clear=True):
+            os.environ["DATABASE_URL"] = "postgresql://app@localhost/x"
+            with self.assertRaisesRegex(RuntimeError, "SUPABASE_DB_URL"):
+                get_migration_url()
 
     def test_migration_url_required(self):
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(RuntimeError):
                 get_migration_url()
+
+    def test_alembic_url_normalizes_driver_and_escapes_interpolation(self):
+        self.assertEqual(
+            alembic_url_for_config(
+                "postgresql+asyncpg://app:p%40ss@localhost/db"
+            ),
+            "postgresql://app:p%%40ss@localhost/db",
+        )
+        self.assertEqual(
+            alembic_url_for_config("postgres://app@localhost/db"),
+            "postgresql://app@localhost/db",
+        )
+
+    def test_offline_alembic_loads_owner_url_without_runtime_url(self):
+        backend_dir = Path(__file__).resolve().parents[1]
+        environment = os.environ.copy()
+        environment.pop("DATABASE_URL", None)
+        environment["DATABASE_URL"] = (
+            "postgresql://app:test@127.0.0.1/change_app_test"
+        )
+        environment["SUPABASE_DB_URL"] = (
+            "postgresql://owner:p%40ss@127.0.0.1/change_app_test"
+        )
+        environment["PYTHON_DOTENV_DISABLED"] = "1"
+        result = subprocess.run(
+            [sys.executable, "-m", "alembic", "upgrade", "head", "--sql"],
+            cwd=backend_dir,
+            env=environment,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

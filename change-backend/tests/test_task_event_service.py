@@ -33,8 +33,9 @@ class FakeSavepoint(AbstractAsyncContextManager):
 
 
 class FakeSession:
-    def __init__(self, flush_error=None, execute_side_effect=None):
+    def __init__(self, flush_error=None, execute_side_effect=None, commit_error=None):
         self.flush_error = flush_error
+        self.commit_error = commit_error
         self.pending_events = []
         self.committed_events = []
         self.task_completed = False
@@ -58,12 +59,16 @@ class FakeSession:
             raise self.flush_error
 
     async def commit(self):
+        if self.commit_error is not None:
+            raise self.commit_error
         self.committed_events.extend(self.pending_events)
         self.pending_events.clear()
 
 
 class TaskEventServiceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_undated_task_query_returns_only_pending_tasks_without_a_due_date(self):
+    async def test_undated_task_query_returns_pending_and_in_progress_tasks_without_a_due_date(
+        self,
+    ):
         expected_tasks = [SimpleNamespace(id=uuid.uuid4())]
         result = Mock()
         result.scalars.return_value.all.return_value = expected_tasks
@@ -76,7 +81,8 @@ class TaskEventServiceTests(unittest.IsolatedAsyncioTestCase):
         statement = str(db.execute.await_args.args[0])
         self.assertIn("tasks.user_id = :user_id_1", statement)
         self.assertIn("tasks.is_deleted IS false", statement)
-        self.assertIn("tasks.status = :status_1", statement)
+        self.assertIn("tasks.status IN ", statement)
+        self.assertNotIn("tasks.status = :status_1", statement)
         self.assertIn("tasks.due_date IS NULL", statement)
 
     async def test_event_is_pending_for_callers_commit(self):
@@ -188,6 +194,28 @@ class TaskEventServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(db.deleted, [])
         self.assertEqual(queued.attempts, 1)
         self.assertEqual(queued.last_error, "RuntimeError")
+        self.assertIsNotNone(queued.last_attempted_at)
+        order_clause = str(db.execute.await_args_list[0].args[0]).lower()
+        self.assertIn("coalesce(task_event_outbox.last_attempted_at", order_clause)
+
+    async def test_final_commit_failure_is_not_reported_as_delivered(self):
+        queued = TaskEventOutbox(
+            id=uuid.uuid4(),
+            user_id=uuid.uuid4(),
+            event_type="created",
+            occurred_at=datetime.now(timezone.utc),
+            event_metadata={},
+        )
+        queued_result = Mock()
+        queued_result.scalars.return_value.all.return_value = [queued]
+        timeout_result = Mock(scalar_one=Mock(return_value="0"))
+        db = FakeSession(
+            execute_side_effect=[queued_result, timeout_result, Mock(), Mock()],
+            commit_error=RuntimeError("commit failed"),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "commit failed"):
+            await deliver_task_event_outbox(db)
 
     async def test_overdue_processor_skips_a_deadline_already_recorded(self):
         task_id = uuid.uuid4()

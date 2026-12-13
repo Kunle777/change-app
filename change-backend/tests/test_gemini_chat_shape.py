@@ -82,5 +82,13 @@ class ChatMessageShapeTests(unittest.TestCase):
         self.assertIsNotNone(message[0].function_response)
 
 
+class ChatTimeoutBudgetTests(unittest.TestCase):
+    def test_generation_budget_stays_within_client_timeout(self):
+        # The client aborts at CHAT_REQUEST_TIMEOUT_MS (75s); the server
+        # generation budget plus context assembly must fit inside it, or
+        # the client kills turns the server would have completed.
+        self.assertLessEqual(gemini.GEMINI_REQUEST_TIMEOUT_MS, 60_000)
+
+
 if __name__ == "__main__":
     unittest.main()

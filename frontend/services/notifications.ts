@@ -9,6 +9,80 @@ import { recordTaskEvent } from './taskEvents';
 const STORAGE_KEY_PREFIX = 'notif_id_for_task_';
 const STORAGE_TIME_PREFIX = 'notif_time_for_task_';
 const TASK_REMINDER_TYPE = 'task_reminder';
+const TEST_NOTIFICATION_TYPE = 'notification_test';
+const DEFAULT_CHANNEL_ID = 'default';
+// Android ignores behavior changes (vibration, sound, importance) on an
+// existing channel ID, so the distinct priority vibration lives on a new
+// versioned channel. The legacy ID is read-only: it seeds the new
+// channel's importance/vibration prefs and is never created, scheduled
+// to, modified, or deleted (already-scheduled reminders still need it).
+const LEGACY_PRIORITY_CHANNEL_ID = 'priority-reminders';
+const PRIORITY_CHANNEL_ID = 'priority-reminders-v2';
+// Short double buzz (ordinary) vs long double buzz (priority): told apart
+// by feel, without reading the notification text.
+const ORDINARY_VIBRATION_PATTERN = [0, 250, 250, 250];
+const PRIORITY_VIBRATION_PATTERN = [0, 500, 200, 500];
+// Android NotificationManager interruption filters. Only ALL (2) lets every
+// notification interrupt; the rest mean a Do Not Disturb mode is limiting
+// delivery. UNKNOWN (1) is treated as not-limiting (nothing observed).
+const DND_LIMITING_FILTERS = new Set([3, 4, 5]);
+
+/** Every way a reminder scheduling attempt can end. Never treat null as success. */
+export type ScheduleFailureReason =
+  | 'permission-denied'
+  | 'channel-unavailable'
+  | 'channel-blocked'
+  | 'invalid-date'
+  | 'past-date'
+  | 'unsupported-environment'
+  | 'scheduling-error';
+
+export type ScheduleResult =
+  | { status: 'scheduled'; notificationId: string }
+  | { status: 'not-required' }
+  | { status: 'failed'; reason: ScheduleFailureReason; message: string };
+
+/**
+ * User-facing alert content for a scheduling failure, or null when no alert
+ * is wanted (success, not-required, or expected dev-environment limits).
+ * Never includes task content — messages are fixed strings.
+ */
+export function scheduleFailureAlert(
+  result: ScheduleResult | null | undefined,
+): { title: string; message: string; showSettings: boolean } | null {
+  if (!result || result.status !== 'failed') return null;
+  switch (result.reason) {
+    case 'unsupported-environment':
+      return null;
+    case 'permission-denied':
+      return {
+        title: 'Task saved, reminder is off',
+        message: 'Notifications are turned off for Elvyn, so this reminder was not set. Turn them on in system settings and reschedule the task.',
+        showSettings: true,
+      };
+    case 'channel-blocked':
+      return {
+        title: 'Task saved, reminder is off',
+        message: 'The Elvyn reminder channel is disabled in system settings, so this reminder was not set. Re-enable it and reschedule the task.',
+        showSettings: true,
+      };
+    case 'past-date':
+      return {
+        title: 'Task saved, reminder skipped',
+        message: 'The reminder time is already past, so no reminder was set. The task itself is saved — pick a future time to be reminded.',
+        showSettings: false,
+      };
+    case 'channel-unavailable':
+    case 'invalid-date':
+    case 'scheduling-error':
+    default:
+      return {
+        title: 'Task saved, reminder not set',
+        message: 'Something went wrong while setting the reminder. The task itself is saved — please reschedule it to try again.',
+        showSettings: false,
+      };
+  }
+}
 const isExpoGo = (() => {
   const constants = Constants as typeof Constants & { expoGo?: boolean };
   return (
@@ -54,7 +128,7 @@ export async function requestNotificationPermissions(): Promise<boolean> {
     await Notifications.setNotificationChannelAsync('default', {
       name: 'default',
       importance: Notifications.AndroidImportance.HIGH,
-      vibrationPattern: [0, 250, 250, 250],
+      vibrationPattern: ORDINARY_VIBRATION_PATTERN,
     });
   }
 
@@ -76,7 +150,7 @@ export async function scheduleTestNotification(): Promise<{
     throw new Error(`Android notification permission is ${permissions.status}.`);
   }
 
-  const channel = await Notifications.getNotificationChannelAsync('default');
+  const channel = await Notifications.getNotificationChannelAsync(DEFAULT_CHANNEL_ID);
   if (channel?.importance === Notifications.AndroidImportance.NONE) {
     throw new Error('Android has disabled the app notification channel. Enable it in system settings.');
   }
@@ -86,7 +160,7 @@ export async function scheduleTestNotification(): Promise<{
       title: 'Elvyn notification test',
       body: 'Local notifications are working on this device.',
       sound: true,
-      data: { type: 'notification_test' },
+      data: { type: TEST_NOTIFICATION_TYPE },
     },
     trigger: {
       type: Notifications.SchedulableTriggerInputTypes.DATE,
@@ -106,57 +180,282 @@ export async function scheduleTestNotification(): Promise<{
   };
 }
 
+export type TestVerificationOutcome =
+  | { state: 'received'; notificationId: string; receivedAfterMs: number }
+  | { state: 'scheduled-unconfirmed'; notificationId: string; waitedMs: number }
+  | { state: 'failed'; message: string };
+
+/**
+ * Schedules a test notification and watches for its actual receipt.
+ * 'received' means the OS delivered it to the app listener; anything else
+ * must never be presented as proof of delivery. A backgrounded or
+ * terminated app cannot observe receipt, so that case reports
+ * 'scheduled-unconfirmed' — never failure.
+ */
+export async function verifyTestNotification(timeoutMs = 15000): Promise<TestVerificationOutcome> {
+  let scheduled: { notificationId: string };
+  try {
+    scheduled = await scheduleTestNotification();
+  } catch (error) {
+    return {
+      state: 'failed',
+      message: error instanceof Error && error.message
+        ? error.message
+        : 'The test notification could not be scheduled.',
+    };
+  }
+  const startedAt = Date.now();
+  return new Promise<TestVerificationOutcome>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      subscription.remove();
+      resolve({
+        state: 'scheduled-unconfirmed',
+        notificationId: scheduled.notificationId,
+        waitedMs: Date.now() - startedAt,
+      });
+    }, timeoutMs);
+    const subscription = Notifications.addNotificationReceivedListener((notification) => {
+      if (settled) return;
+      const request = notification.request;
+      const matchesId = request.identifier === scheduled.notificationId;
+      const matchesTest = request.content.data?.type === TEST_NOTIFICATION_TYPE;
+      if (!matchesId && !matchesTest) return;
+      settled = true;
+      clearTimeout(timer);
+      subscription.remove();
+      resolve({
+        state: 'received',
+        notificationId: request.identifier,
+        receivedAfterMs: Date.now() - startedAt,
+      });
+    });
+  });
+}
+
+/** Pure mapping of Android's interruption filter to "DND is limiting". */
+export function isDndLimiting(interruptionFilter: unknown): boolean {
+  return typeof interruptionFilter === 'number' && DND_LIMITING_FILTERS.has(interruptionFilter);
+}
+
+export type NotificationEnvironmentState = {
+  supported: boolean;
+  permissionGranted: boolean | null;
+  defaultChannelBlocked: boolean | null;
+  priorityChannelBlocked: boolean | null;
+  /** True when a Do Not Disturb mode is currently limiting interruptions. */
+  dndLimiting: boolean | null;
+};
+
+/**
+ * Reads the current notification environment for settings display. Read-only:
+ * never requests permission, never creates or modifies channels. All fields
+ * are null when they could not be observed (unsupported platform or error).
+ */
+export async function getNotificationEnvironmentState(): Promise<NotificationEnvironmentState> {
+  const unknown: NotificationEnvironmentState = {
+    supported: false,
+    permissionGranted: null,
+    defaultChannelBlocked: null,
+    priorityChannelBlocked: null,
+    dndLimiting: null,
+  };
+  if (isExpoGo || Platform.OS !== 'android' || !Device.isDevice) return unknown;
+  try {
+    const permissions = await Notifications.getPermissionsAsync();
+    const permissionGranted = permissions.status === 'granted';
+    let defaultChannelBlocked: boolean | null = null;
+    let priorityChannelBlocked: boolean | null = null;
+    try {
+      const [defaultChannel, priorityChannel, legacyPriorityChannel] = await Promise.all([
+        Notifications.getNotificationChannelAsync(DEFAULT_CHANNEL_ID),
+        Notifications.getNotificationChannelAsync(PRIORITY_CHANNEL_ID),
+        Notifications.getNotificationChannelAsync(LEGACY_PRIORITY_CHANNEL_ID),
+      ]);
+      if (defaultChannel) {
+        defaultChannelBlocked = defaultChannel.importance === Notifications.AndroidImportance.NONE;
+      }
+      const effectivePriority = priorityChannel ?? legacyPriorityChannel;
+      if (effectivePriority) {
+        priorityChannelBlocked = effectivePriority.importance === Notifications.AndroidImportance.NONE;
+      }
+    } catch {
+      // Channel state stays null; permission state below is still useful.
+    }
+    const android = (permissions as { android?: { interruptionFilter?: unknown } }).android;
+    const filter = android?.interruptionFilter;
+    return {
+      supported: true,
+      permissionGranted,
+      defaultChannelBlocked,
+      priorityChannelBlocked,
+      dndLimiting: typeof filter === 'number' ? isDndLimiting(filter) : null,
+    };
+  } catch {
+    return { ...unknown, supported: true };
+  }
+}
+
+/**
+ * Ensures the Android channel a reminder needs. A never-created channel is
+ * created with the app's standard config; an existing channel is never
+ * modified, so user preferences (including lower importance) are preserved.
+ *
+ * Priority uses the versioned channel: a blocked legacy channel blocks
+ * creation (never bypassed), and a user-lowered importance or disabled
+ * vibration on the legacy channel is inherited by the new channel.
+ */
+async function ensureReminderChannel(
+  channelId: string,
+): Promise<{ usable: true } | { usable: false; blocked: boolean }> {
+  if (Platform.OS !== 'android') return { usable: true };
+  try {
+    const existing = await Notifications.getNotificationChannelAsync(channelId);
+    if (existing) {
+      return existing.importance === Notifications.AndroidImportance.NONE
+        ? { usable: false, blocked: true }
+        : { usable: true };
+    }
+    if (channelId === PRIORITY_CHANNEL_ID) {
+      const legacy = await Notifications.getNotificationChannelAsync(LEGACY_PRIORITY_CHANNEL_ID);
+      if (legacy?.importance === Notifications.AndroidImportance.NONE) {
+        return { usable: false, blocked: true };
+      }
+      const legacyImportance = legacy?.importance;
+      await Notifications.setNotificationChannelAsync(PRIORITY_CHANNEL_ID, {
+        name: 'Priority Reminders',
+        importance:
+          typeof legacyImportance === 'number' && legacyImportance < Notifications.AndroidImportance.MAX
+            ? legacyImportance
+            : Notifications.AndroidImportance.MAX,
+        bypassDnd: true,
+        enableVibrate: legacy?.enableVibrate !== false,
+        vibrationPattern: PRIORITY_VIBRATION_PATTERN,
+      });
+    } else {
+      await Notifications.setNotificationChannelAsync(DEFAULT_CHANNEL_ID, {
+        name: 'default',
+        importance: Notifications.AndroidImportance.HIGH,
+        vibrationPattern: ORDINARY_VIBRATION_PATTERN,
+      });
+    }
+    const created = await Notifications.getNotificationChannelAsync(channelId);
+    if (!created || created.importance === Notifications.AndroidImportance.NONE) {
+      return { usable: false, blocked: created?.importance === Notifications.AndroidImportance.NONE };
+    }
+    return { usable: true };
+  } catch {
+    return { usable: false, blocked: false };
+  }
+}
+
 export async function scheduleTaskReminder(
   taskId: string,
   title: string,
   reminderDate: Date,
   priorityReminder = false,
-): Promise<string | null> {
-  if (isExpoGo || Platform.OS === 'web' || !Device.isDevice) return null;
-  if (!(reminderDate instanceof Date) || !Number.isFinite(reminderDate.getTime())) return null;
-  if (reminderDate.getTime() <= Date.now()) return null;
-
-  const permissionGranted = await requestNotificationPermissions();
-  if (!permissionGranted) return null;
-
-  const Notifications = await import('expo-notifications');
-
-  if (Platform.OS === 'android' && priorityReminder) {
-    await Notifications.setNotificationChannelAsync('priority-reminders', {
-      name: 'Priority Reminders',
-      importance: Notifications.AndroidImportance.MAX,
-      bypassDnd: true,
-      vibrationPattern: [0, 250, 250, 250],
-    });
+): Promise<ScheduleResult> {
+  if (isExpoGo || Platform.OS === 'web' || !Device.isDevice) {
+    return {
+      status: 'failed',
+      reason: 'unsupported-environment',
+      message: 'Local reminders need the installed app on a physical phone.',
+    };
+  }
+  if (!(reminderDate instanceof Date) || !Number.isFinite(reminderDate.getTime())) {
+    return {
+      status: 'failed',
+      reason: 'invalid-date',
+      message: 'The reminder time is not a valid date.',
+    };
+  }
+  if (reminderDate.getTime() <= Date.now()) {
+    return {
+      status: 'failed',
+      reason: 'past-date',
+      message: 'The reminder time is already past.',
+    };
   }
 
-  const notificationId = await Notifications.scheduleNotificationAsync({
-    content: {
-      title: 'Task Reminder',
-      body: title,
-      sound: true,
-      data: {
-        type: TASK_REMINDER_TYPE,
-        taskId,
-        reminderTime: reminderDate.toISOString(),
-        priorityReminder,
+  let permissionGranted = false;
+  try {
+    permissionGranted = await requestNotificationPermissions();
+  } catch {
+    permissionGranted = false;
+  }
+  if (!permissionGranted) {
+    return {
+      status: 'failed',
+      reason: 'permission-denied',
+      message: 'Notification permission is not granted.',
+    };
+  }
+
+  const channelId = priorityReminder ? PRIORITY_CHANNEL_ID : DEFAULT_CHANNEL_ID;
+  const channel = await ensureReminderChannel(channelId);
+  if (!channel.usable) {
+    return {
+      status: 'failed',
+      reason: channel.blocked ? 'channel-blocked' : 'channel-unavailable',
+      message: channel.blocked
+        ? 'The reminder notification channel is disabled in system settings.'
+        : 'The reminder notification channel is unavailable.',
+    };
+  }
+
+  let notificationId: string;
+  try {
+    notificationId = await Notifications.scheduleNotificationAsync({
+      content: {
+        title: 'Task Reminder',
+        body: title,
+        sound: true,
+        data: {
+          type: TASK_REMINDER_TYPE,
+          taskId,
+          reminderTime: reminderDate.toISOString(),
+          priorityReminder,
+        },
       },
-    },
-    trigger: {
-      type: Notifications.SchedulableTriggerInputTypes.DATE,
-      date: reminderDate,
-      ...(Platform.OS === 'android' && {
-        channelId: priorityReminder ? 'priority-reminders' : 'default',
-      }),
-    },
-  });
+      trigger: {
+        type: Notifications.SchedulableTriggerInputTypes.DATE,
+        date: reminderDate,
+        ...(Platform.OS === 'android' && { channelId }),
+      },
+    });
+  } catch (error) {
+    return {
+      status: 'failed',
+      reason: 'scheduling-error',
+      message: `The system rejected the reminder (${error instanceof Error ? error.name : 'error'}).`,
+    };
+  }
+
+  try {
+    const scheduled = await Notifications.getAllScheduledNotificationsAsync();
+    if (!scheduled.some((notification) => notification.identifier === notificationId)) {
+      return {
+        status: 'failed',
+        reason: 'scheduling-error',
+        message: 'Android did not keep the reminder in its scheduled list.',
+      };
+    }
+  } catch {
+    return {
+      status: 'failed',
+      reason: 'scheduling-error',
+      message: 'The reminder could not be verified with the system scheduler.',
+    };
+  }
 
   await AsyncStorage.multiSet([
     [STORAGE_KEY_PREFIX + taskId, notificationId],
     [STORAGE_TIME_PREFIX + taskId, reminderDate.toISOString()],
   ]);
   void recordTaskEvent(taskId, 'reminder_scheduled', reminderDate.toISOString(), notificationId);
-  return notificationId;
+  return { status: 'scheduled', notificationId };
 }
 
 export async function cancelTaskReminder(taskId: string): Promise<void> {
@@ -183,10 +482,11 @@ export async function cancelTaskReminder(taskId: string): Promise<void> {
 export async function rescheduleTaskReminder(
   taskId: string,
   title: string,
-  newReminderDate: Date,
+  newReminderDate: Date | null | undefined,
   priorityReminder = false,
-): Promise<string | null> {
+): Promise<ScheduleResult> {
   await cancelTaskReminder(taskId);
+  if (!newReminderDate) return { status: 'not-required' };
   return scheduleTaskReminder(taskId, title, newReminderDate, priorityReminder);
 }
 
@@ -226,10 +526,48 @@ export async function clearTaskReminders(): Promise<void> {
   }
 }
 
+type SchedulingGate = {
+  ordinary: boolean;
+  priority: boolean;
+};
+
+/**
+ * Reads (never requests) whether this run is allowed to schedule, per
+ * channel. When permission is denied or a channel is explicitly blocked,
+ * scheduling to that channel is skipped while cancellation still proceeds,
+ * so repeats never hammer a state the user must fix in system settings.
+ * A never-created channel stays open: the schedule path creates it.
+ */
+async function schedulingGate(): Promise<SchedulingGate> {
+  const closed: SchedulingGate = { ordinary: false, priority: false };
+  try {
+    const permissions = await Notifications.getPermissionsAsync();
+    if (permissions.status !== 'granted') return closed;
+    if (Platform.OS !== 'android') return { ordinary: true, priority: true };
+    const [defaultChannel, priorityChannel, legacyPriorityChannel] = await Promise.all([
+      Notifications.getNotificationChannelAsync(DEFAULT_CHANNEL_ID),
+      Notifications.getNotificationChannelAsync(PRIORITY_CHANNEL_ID),
+      Notifications.getNotificationChannelAsync(LEGACY_PRIORITY_CHANNEL_ID),
+    ]);
+    const open = (importance: number | undefined) =>
+      importance === undefined || importance !== Notifications.AndroidImportance.NONE;
+    return {
+      ordinary: open(defaultChannel?.importance),
+      priority: open((priorityChannel ?? legacyPriorityChannel)?.importance),
+    };
+  } catch {
+    return closed;
+  }
+}
+
 async function reconcileTaskReminders() {
   try {
     const { getUpcomingTasks } = await import('./tasks');
     const upcoming = await getUpcomingTasks(14);
+    const gate = await schedulingGate();
+    if (!gate.ordinary || !gate.priority) {
+      console.warn('Skipping some reminder scheduling during reconcile: notifications unavailable.');
+    }
     const tasksById = new Map(upcoming.map((task: UpcomingReminderTask) => [task.id, task]));
     const scheduled = await Notifications.getAllScheduledNotificationsAsync();
     const scheduledIds = new Set(scheduled.map((notification) => notification.identifier));
@@ -302,7 +640,17 @@ async function reconcileTaskReminders() {
         ...(storedId ? [storedId] : []),
       ]);
       await AsyncStorage.multiRemove([key, timeKey]);
-      await scheduleTaskReminder(task.id, task.title, new Date(currentTimestamp), task.priority_reminder);
+      if (task.priority_reminder ? !gate.priority : !gate.ordinary) continue;
+      const scheduled = await scheduleTaskReminder(
+        task.id,
+        task.title,
+        new Date(currentTimestamp),
+        task.priority_reminder,
+      );
+      // Only failures are logged, with the reason — never task content.
+      if (scheduled.status === 'failed') {
+        console.warn(`Reconcile could not schedule a reminder: ${scheduled.reason}.`);
+      }
     }
 
     for (const key of reminderKeys) {

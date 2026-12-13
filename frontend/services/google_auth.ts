@@ -1,7 +1,9 @@
 import * as WebBrowser from 'expo-web-browser';
 import * as AuthSession from 'expo-auth-session';
 import { Platform } from 'react-native';
-import { supabase } from './supabase';
+import { supabase, supabasePkce } from './supabase';
+import { assertOAuthCallbackPrefix, parseOAuthCallback } from '../utils/oauthCallback';
+import { assertSecureRandom } from '../utils/secureRandom';
 
 WebBrowser.maybeCompleteAuthSession();
 
@@ -9,13 +11,16 @@ export async function signInWithGoogle() {
   if (Platform.OS === 'web') {
     throw new Error('Google sign-in is available in the Android and iOS app, not the web preview.');
   }
+  // Fail closed before the browser opens: without verified randomness the
+  // SDK would mint the PKCE verifier from Math.random().
+  assertSecureRandom();
 
   const redirectTo = AuthSession.makeRedirectUri({
     scheme: 'elvyn',
     path: 'auth/callback',
   });
 
-  const { data, error } = await supabase.auth.signInWithOAuth({
+  const { data, error } = await supabasePkce.auth.signInWithOAuth({
     provider: 'google',
     options: {
       redirectTo,
@@ -35,37 +40,21 @@ export async function signInWithGoogle() {
 }
 
 async function finishGoogleSignIn(callbackUrl: string) {
-  const [urlWithoutFragment, fragment] = callbackUrl.split('#');
-  const query = urlWithoutFragment.split('?')[1] ?? '';
-  const params = new URLSearchParams(fragment || query);
-  const callbackError = params.get('error_description') || params.get('error');
-  if (callbackError) {
-    throw new Error(decodeURIComponent(callbackError.replace(/\+/g, ' ')));
+  assertOAuthCallbackPrefix(callbackUrl);
+  const parsed = parseOAuthCallback(callbackUrl);
+
+  const { data, error } = await supabasePkce.auth.exchangeCodeForSession(parsed.code);
+  if (error || !data.session) {
+    throw new Error(error?.message ?? 'No session data returned from Google sign-in');
   }
-  const access_token = params.get('access_token');
-  const refresh_token = params.get('refresh_token');
-
-  if (access_token && refresh_token) {
-    const { data, error } = await supabase.auth.setSession({
-      access_token,
-      refresh_token,
-    });
-
-    if (error) {
-      throw new Error(error.message);
-    }
-
-    return data.session;
-  }
-
-  const code = new URLSearchParams(query).get('code');
-  if (!code) {
-    throw new Error('No session data returned from Google sign-in');
-  }
-
-  const { data, error } = await supabase.auth.exchangeCodeForSession(code);
-  if (error) {
-    throw new Error(error.message);
+  // Hand the exchanged tokens to the main client: it owns the persisted
+  // session and notifies the app's auth listeners.
+  const { error: adoptError } = await supabase.auth.setSession({
+    access_token: data.session.access_token,
+    refresh_token: data.session.refresh_token,
+  });
+  if (adoptError) {
+    throw new Error(adoptError.message);
   }
 
   return data.session;

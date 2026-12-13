@@ -2,6 +2,7 @@ import {
   cardSummaryFallback,
   mapConversationMessages,
   outcomeText,
+  pruneStaleLocalOnly,
   resolvedCardLabel,
 } from './chatMessages';
 import type {
@@ -37,7 +38,14 @@ function pending(overrides: Partial<PendingChatAction> = {}): PendingChatAction 
 }
 
 function detail(messages: ChatConversationTurn[]): ChatConversationDetail {
-  return { id: 'conv-1', title: 'Chat', updated_at: '2026-12-12T10:00:00Z', messages };
+  return {
+    id: 'conv-1',
+    title: 'Chat',
+    updated_at: '2026-12-12T10:00:00Z',
+    messages,
+    has_more: false,
+    next_cursor: null,
+  };
 }
 
 describe('outcomeText', () => {
@@ -48,6 +56,8 @@ describe('outcomeText', () => {
     ['updated', null, 'Done. I updated the task.'],
     ['cancelled', 'Gym', 'Done. I cancelled "Gym".'],
     ['cancelled', null, 'Done. I cancelled the task.'],
+    ['completed', 'Database Assignment', 'Done. I marked "Database Assignment" as completed.'],
+    ['completed', null, 'Done. I marked the task as completed.'],
     ['rejected', null, 'No problem. Nothing was changed.'],
     ['expired', null, 'That one expired. Ask me again and I will set it up fresh.'],
     ['stale', null, 'That task changed in the meantime. Ask me again and I will use the latest version.'],
@@ -73,6 +83,7 @@ describe('resolvedCardLabel', () => {
     ['created', 'Added'],
     ['updated', 'Updated'],
     ['cancelled', 'Cancelled'],
+    ['completed', 'Completed'],
     ['rejected', 'Not changed'],
     ['expired', 'Expired — ask me again'],
     ['stale', 'Out of date — ask me again'],
@@ -199,6 +210,24 @@ describe('mapConversationMessages', () => {
     expect(proposed?.pendingActionStatus).toBe('updated');
   });
 
+  it('retains resolution metadata so paginated pages can reconcile proposal state', () => {
+    const messages = mapConversationMessages(
+      detail([
+        turn({
+          id: 'resolution',
+          resolved_action_id: 'pa_1',
+          resolved_action_status: 'completed',
+        }),
+      ]),
+      [],
+    );
+
+    expect(messages[1]).toMatchObject({
+      resolvedActionId: 'pa_1',
+      resolvedActionStatus: 'completed',
+    });
+  });
+
   it('does not duplicate the narration of a text confirmation', () => {
     const messages = mapConversationMessages(
       detail([
@@ -227,5 +256,58 @@ describe('mapConversationMessages', () => {
 
     expect(messages).toHaveLength(3);
     expect(messages[2].text).toContain('no longer available');
+  });
+});
+
+describe('pruneStaleLocalOnly', () => {
+  const bubble = (role: 'user' | 'ai', text: string, extra = {}) => ({
+    id: `${role}-${text}`,
+    role,
+    text,
+    timestamp: '10:00',
+    ...extra,
+  });
+  const stashEntry = (text: string, key = 'req-1') => ({
+    user: bubble('user', text),
+    failed: bubble('ai', "Elvyn couldn't complete that request.", {
+      failed: true,
+      retryText: text,
+      retryRequestId: key,
+    }),
+  });
+
+  it('keeps failures with no matching restored turn', () => {
+    const stash = [stashEntry('Unsent question')];
+    const mapped = [
+      bubble('user', 'Older question'),
+      bubble('ai', 'Older answer'),
+    ];
+
+    expect(pruneStaleLocalOnly(stash, mapped)).toEqual(stash);
+  });
+
+  it('drops failures whose question already appears (persisted or re-sent)', () => {
+    const stash = [stashEntry('Add a task'), stashEntry('Still unsent')];
+    const mapped = [
+      bubble('user', 'Add a task'),
+      bubble('ai', 'Done.'),
+    ];
+
+    const kept = pruneStaleLocalOnly(stash, mapped);
+
+    expect(kept).toHaveLength(1);
+    expect(kept[0].user.text).toBe('Still unsent');
+  });
+
+  it('matches user messages only, never assistant text', () => {
+    const stash = [stashEntry('Done.')];
+    const mapped = [bubble('ai', 'Done.')];
+
+    expect(pruneStaleLocalOnly(stash, mapped)).toHaveLength(1);
+  });
+
+  it('returns the same empty array without work', () => {
+    const empty: ReturnType<typeof stashEntry>[] = [];
+    expect(pruneStaleLocalOnly(empty, [])).toBe(empty);
   });
 });

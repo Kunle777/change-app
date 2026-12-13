@@ -16,3 +16,4 @@ class EntitlementsResponse(BaseModel):
 class UserProfileResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     first_name: str | None
+    calendar_sync_enabled: bool = True

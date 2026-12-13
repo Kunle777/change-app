@@ -1,6 +1,6 @@
 import uuid
 import re
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from app.ai.task_context import find_tasks_by_name
@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 
 AUTO_EXECUTE_TOOLS = {"create_task"}
-CONFIRMATION_REQUIRED_TOOLS = {"update_task", "delete_task"}
+CONFIRMATION_REQUIRED_TOOLS = {"update_task", "delete_task", "complete_task"}
 SUPPORTED_TOOLS = AUTO_EXECUTE_TOOLS | CONFIRMATION_REQUIRED_TOOLS
 
 
@@ -30,6 +30,34 @@ def _user_timezone(user: User) -> ZoneInfo:
         return ZoneInfo(user.last_active_timezone or "Africa/Lagos")
     except Exception:
         return ZoneInfo("Africa/Lagos")
+
+
+def _format_user_datetime(value, user, *, date_only=False):
+    """Render a UTC instant for user-facing text in the user's timezone.
+
+    Timed values become e.g. "Sat 13 Dec, 4:00 PM WAT"; date-only values
+    render the day alone so no time is invented. Structured ISO values in
+    API payloads are untouched. Missing or invalid timezones fall back to
+    Lagos rather than failing the confirmation.
+    """
+    if value is None:
+        return ""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    try:
+        local = value.astimezone(_user_timezone(user))
+    except Exception:
+        local = value.astimezone(ZoneInfo("Africa/Lagos"))
+    day = local.strftime("%a %d %b")
+    if date_only:
+        return day
+    suffix = "AM" if local.hour < 12 else "PM"
+    clock = f"{local.hour % 12 or 12}:{local.minute:02d} {suffix}"
+    try:
+        abbrev = local.tzname() or ""
+    except Exception:
+        abbrev = ""
+    return f"{day}, {clock} {abbrev}".rstrip()
 
 
 def _parse_due_date(raw: object, user: User) -> datetime | None:
@@ -78,6 +106,60 @@ def _parse_reminder_time(
     return result
 
 
+REMINDER_DEFAULT_ADVANCE = timedelta(minutes=30)
+
+_REMINDER_DECLINE_CUE = re.compile(
+    r"\b(no reminder|don't remind|do not remind|without (a )?reminder|"
+    r"no notification|don't notify|do not notify|don't need (a )?reminder)\b",
+    re.I,
+)
+_REMINDER_REQUEST_CUE = re.compile(
+    r"\bremind\w*\s+(me\s+)?(at|by|on|before)\b",
+    re.I,
+)
+
+
+def _apply_reminder_default(
+    due_utc: datetime | None,
+    due_all_day: bool,
+    model_reminder_utc: datetime | None,
+    message: str | None,
+    now: datetime,
+) -> tuple[datetime | None, str | None]:
+    """Deterministic 30-minute reminder default. Returns (reminder, note).
+
+    Notes: "default" (computed), "echo-default" (model echoed the deadline),
+    "declined" (user declined), "too-close" (deadline too near), None.
+    Date-only tasks and explicit user times are never invented or shifted.
+    """
+    if due_utc is None or due_all_day:
+        return model_reminder_utc, None
+    text = message or ""
+    if _REMINDER_DECLINE_CUE.search(text):
+        return None, "declined"
+    if model_reminder_utc is not None:
+        if model_reminder_utc == due_utc and not _REMINDER_REQUEST_CUE.search(text):
+            candidate = due_utc - REMINDER_DEFAULT_ADVANCE
+            if candidate <= now:
+                return None, "too-close"
+            return candidate, "echo-default"
+        return model_reminder_utc, None
+    candidate = due_utc - REMINDER_DEFAULT_ADVANCE
+    if candidate <= now:
+        return None, "too-close"
+    return candidate, "default"
+
+
+def _reminder_note_suffix(note: str | None) -> str:
+    if note == "declined":
+        return " (no reminder, as requested)"
+    if note == "too-close":
+        return " (no reminder: the deadline is too close for a 30-minute heads-up)"
+    if note in ("default", "echo-default"):
+        return " (30 minutes before the deadline)"
+    return ""
+
+
 async def _resolve_task(
     db: AsyncSession,
     user: User,
@@ -110,7 +192,15 @@ async def _resolve_task(
                     "title": task.title,
                     "status": task.status.name.lower(),
                     "deadline": (
-                        task.due_date.isoformat() if task.due_date else None
+                        _format_user_datetime(
+                            task.due_date,
+                            user,
+                            date_only=bool(
+                                getattr(task, "due_date_is_all_day", False)
+                            ),
+                        )
+                        if task.due_date
+                        else None
                     ),
                 }
                 for task in matches[:5]
@@ -227,8 +317,10 @@ async def validate_confirmation_tool(
     *,
     is_pending: bool = False,
     request_message: str | None = None,
+    now: datetime | None = None,
 ) -> tuple[dict, str] | dict:
     """Validate a proposed action and recheck task ownership before staging confirmation."""
+    now = now or datetime.now(timezone.utc)
     if tool_name == "update_task":
         allowed = {"task_id", "task_name", "due_date", "priority", "reminder_time"}
         if is_pending:
@@ -288,8 +380,10 @@ async def validate_confirmation_tool(
                     len(arguments["due_date"].strip()) == 10
                 )
             summary_parts.append(
-                f"set its deadline to {arguments['due_date']}"
-                + (" (date only)" if normalized["due_date_is_all_day"] else "")
+                "set its deadline to "
+                + _format_user_datetime(
+                    due_date, user, date_only=normalized["due_date_is_all_day"]
+                )
             )
         if "priority" in arguments:
             priority = _parse_priority(arguments["priority"])
@@ -303,11 +397,58 @@ async def validate_confirmation_tool(
                 bound = task.due_date
                 if bound.tzinfo is None:
                     bound = bound.replace(tzinfo=timezone.utc)
-            reminder = _parse_reminder_time(arguments["reminder_time"], user, bound)
-            if reminder is None:
+            model_reminder = _parse_reminder_time(
+                arguments["reminder_time"], user, bound
+            )
+            if model_reminder is None:
                 raise ValueError("reminder_time cannot be empty")
-            normalized["reminder_time"] = reminder.isoformat()
-            summary_parts.append(f"set a reminder for {arguments['reminder_time']}")
+            if is_pending:
+                reminder, reminder_note = model_reminder, None
+            else:
+                due_for_default = parsed_due_date if parsed_due_date is not None else bound
+                reminder, reminder_note = _apply_reminder_default(
+                    due_for_default, False, model_reminder, request_message, now
+                )
+            if reminder is not None:
+                normalized["reminder_time"] = reminder.isoformat()
+                summary_parts.append(
+                    "set a reminder for "
+                    + _format_user_datetime(reminder, user)
+                    + _reminder_note_suffix(reminder_note)
+                )
+            elif reminder_note in ("declined", "too-close"):
+                # Dropped deliberately: the key stays out of normalized args
+                # so execution verification never compares a missing value.
+                summary_parts.append(
+                    "left the reminder unset"
+                    + _reminder_note_suffix(reminder_note)
+                )
+        elif (
+            not is_pending
+            and "due_date" in arguments
+            and getattr(task, "reminder_time", None) is None
+        ):
+            # A deadline change on a reminder-less task earns the default.
+            # Updates that leave the deadline alone never invent one.
+            reminder, reminder_note = _apply_reminder_default(
+                parsed_due_date,
+                normalized["due_date_is_all_day"],
+                None,
+                request_message,
+                now,
+            )
+            if reminder is not None:
+                normalized["reminder_time"] = reminder.isoformat()
+                summary_parts.append(
+                    "set a reminder for "
+                    + _format_user_datetime(reminder, user)
+                    + _reminder_note_suffix(reminder_note)
+                )
+            elif reminder_note in ("declined", "too-close"):
+                summary_parts.append(
+                    "left the reminder unset"
+                    + _reminder_note_suffix(reminder_note)
+                )
         if not is_pending:
             normalized["_expected_state"] = {
                 "due_date": _due_date_snapshot(task.due_date),
@@ -352,6 +493,37 @@ async def validate_confirmation_tool(
             }
         return normalized, f'Cancel "{task.title}"?'
 
+    if tool_name == "complete_task":
+        allowed = {"task_id", "task_name"}
+        if is_pending:
+            allowed.add("_expected_state")
+        _check_argument_keys(arguments, allowed)
+        task, resolution = await _resolve_task(
+            db, user, arguments, open_only=True, for_update=is_pending
+        )
+        if resolution is not None:
+            return resolution
+        if task is None or not _task_is_modifiable(task):
+            return {"status": "not_found"}
+        if is_pending:
+            expected = arguments.get("_expected_state")
+            actual = {
+                "title": task.title,
+                "status": task.status.name.lower(),
+            }
+            if expected != actual:
+                return {
+                    "status": "stale",
+                    "reason": "This task changed after the proposal. Ask me to prepare a fresh completion.",
+                }
+        normalized = {"task_id": str(task.id)}
+        if not is_pending:
+            normalized["_expected_state"] = {
+                "title": task.title,
+                "status": task.status.name.lower(),
+            }
+        return normalized, f'Mark "{task.title}" as completed?'
+
     if tool_name == "create_task":
         # Only reached when creation is forced through confirmation (untrusted context turn).
         _check_argument_keys(
@@ -373,13 +545,37 @@ async def validate_confirmation_tool(
             normalized["due_date_is_all_day"] = (
                 len(str(arguments.get("due_date", "")).strip()) == 10
             )
-            summary += f" due {arguments['due_date']}"
-        reminder = _parse_reminder_time(
+            summary += (
+                " due "
+                + _format_user_datetime(
+                    due_date,
+                    user,
+                    date_only=normalized["due_date_is_all_day"],
+                )
+            )
+        model_reminder = _parse_reminder_time(
             arguments.get("reminder_time"), user, due_date
         )
+        if is_pending:
+            # Replaying a staged contract: honor it verbatim, never invent.
+            reminder, reminder_note = model_reminder, None
+        else:
+            reminder, reminder_note = _apply_reminder_default(
+                due_date,
+                normalized.get("due_date_is_all_day", False),
+                model_reminder,
+                request_message,
+                now,
+            )
         if reminder is not None:
             normalized["reminder_time"] = reminder.isoformat()
-            summary += f" with a reminder at {arguments['reminder_time']}"
+            summary += (
+                " with a reminder at "
+                + _format_user_datetime(reminder, user)
+                + _reminder_note_suffix(reminder_note)
+            )
+        elif reminder_note in ("declined", "too-close"):
+            summary += _reminder_note_suffix(reminder_note)
         priority = _parse_priority(arguments.get("priority"), default="medium")
         normalized["priority"] = priority.name
         return normalized, summary + "?"
@@ -394,8 +590,11 @@ async def execute_tool(
     arguments: dict,
     *,
     request_message: str | None = None,
+    now: datetime | None = None,
+    from_pending: bool = False,
 ) -> dict:
     """Apply a tool mutation without committing; the caller owns the transaction."""
+    now = now or datetime.now(timezone.utc)
     if tool_name == "create_task":
         _check_argument_keys(
             arguments,
@@ -407,11 +606,24 @@ async def execute_tool(
         _validate_requested_clock(arguments.get("due_date"), user, request_message)
         _validate_requested_date(arguments.get("due_date"), request_message)
         due_date = _parse_due_date(arguments.get("due_date"), user)
-        reminder = _parse_reminder_time(
+        model_reminder = _parse_reminder_time(
             arguments.get("reminder_time"), user, due_date
         )
-        priority = _parse_priority(arguments.get("priority"), default="medium")
         stored_all_day = arguments.get("due_date_is_all_day")
+        if from_pending:
+            reminder, reminder_note = model_reminder, None
+        else:
+            if isinstance(stored_all_day, bool):
+                all_day = stored_all_day
+            else:
+                all_day = (
+                    isinstance(arguments.get("due_date"), str)
+                    and len(arguments["due_date"].strip()) == 10
+                )
+            reminder, reminder_note = _apply_reminder_default(
+                due_date, all_day, model_reminder, request_message, now
+            )
+        priority = _parse_priority(arguments.get("priority"), default="medium")
         task = await task_service.create_task(
             db,
             TaskCreate(
@@ -432,7 +644,7 @@ async def execute_tool(
             commit=False,
         )
         created_reminder = getattr(task, "reminder_time", None)
-        return {
+        outcome = {
             "status": "created",
             "task_id": str(task.id),
             "title": task.title,
@@ -443,6 +655,9 @@ async def execute_tool(
                 getattr(task, "priority_reminder", False)
             ),
         }
+        if reminder_note:
+            outcome["reminder_note"] = reminder_note
+        return outcome
 
     if tool_name == "update_task":
         normalized = await validate_confirmation_tool(
@@ -452,6 +667,7 @@ async def execute_tool(
             arguments,
             is_pending=True,
             request_message=request_message,
+            now=now,
         )
         if isinstance(normalized, dict):
             return normalized
@@ -530,5 +746,26 @@ async def execute_tool(
         if not cancelled.is_deleted:
             return {"status": "error", "reason": "The cancellation could not be verified"}
         return {"status": "cancelled", "task_id": str(cancelled.id), "title": cancelled.title}
+
+    if tool_name == "complete_task":
+        normalized = await validate_confirmation_tool(
+            db, user, tool_name, arguments, is_pending=True, now=now
+        )
+        if isinstance(normalized, dict):
+            return normalized
+        safe_arguments, _ = normalized
+        task_id = _parse_task_id(safe_arguments["task_id"])
+        task = await task_service.get_task_by_id(db, task_id, user.id)
+        if task is None or not _task_is_modifiable(task):
+            return {"status": "error", "reason": "Task not found or not yours"}
+        completed = await task_service.mark_task_completed(
+            db, task_id=task.id, user_id=user.id, commit=False
+        )
+        if completed is None:
+            return {"status": "error", "reason": "Task not found or not yours"}
+        await db.refresh(completed)
+        if completed.status != StatusEnum.completed or completed.completed_at is None:
+            return {"status": "error", "reason": "The completion could not be verified"}
+        return {"status": "completed", "task_id": str(completed.id), "title": completed.title}
 
     return {"status": "error", "reason": f"Unknown tool: {tool_name}"}

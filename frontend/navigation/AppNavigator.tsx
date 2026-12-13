@@ -1,7 +1,18 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
+import { ActivityIndicator, View } from 'react-native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { useNavigation } from '@react-navigation/native';
+import { supabase } from '../services/supabase';
+import type { TaskPrefill } from '../types/task';
+import { hasPendingRecoveryLink } from '../hooks/useAuthDeepLink';
+import { isNetworkAuthError } from '../utils/authErrors';
+import {
+  resolveInitialAuthState,
+  shouldClearSession,
+  shouldResetToLogin,
+} from '../utils/authGate';
+import AuthLogo from '../components/auth/AuthLogo';
 import LoginScreen from '../screens/LoginScreen';
 import RegisterScreen from '../screens/RegisterScreen';
 import HomeScreen from '../screens/HomeScreen';
@@ -22,6 +33,7 @@ import ResetPasswordScreen from '../screens/ResetPasswordScreen';
 import ChangePasswordScreen from '../screens/ChangePasswordScreen';
 import TaskDetailScreen from '../screens/TaskDetailScreen';
 import CalendarScreen from '../screens/CalenderScreen';
+import OverdueScreen from '../screens/OverdueScreen';
 import CreateTaskScreen from '../screens/CreateTaskScreen';
 import WinLogScreen from '../screens/WinLogScreen';
 import { Ionicons } from '@expo/vector-icons';
@@ -37,7 +49,7 @@ export type RootStackParamList = {
   CountryConfirm: { current?: string } | undefined;
   ChangePassword: undefined;
   TaskDetail: { taskId: string };
-  CreateTask: { taskId?: string; prefilledDate?: string } | undefined;
+  CreateTask: { taskId?: string; prefilledDate?: string; prefill?: TaskPrefill } | undefined;
   MainTabs: undefined;
   Profile: undefined;
   NotificationSettings: undefined;
@@ -51,6 +63,7 @@ export type RootStackParamList = {
   CheckIn: { type: 'morning' | 'evening' };
   Calendar: undefined;
   WinLog: undefined;
+  Overdue: undefined;
 };
 
 export type MainTabParamList = {
@@ -73,6 +86,8 @@ function MainTabs() {
         tabBarActiveTintColor: colors.primary,
         tabBarInactiveTintColor: colors.textMuted,
         tabBarStyle: { backgroundColor: colors.surface, borderTopColor: colors.border },
+        // The tab bar must not crowd the input bar while the keyboard is open.
+        tabBarHideOnKeyboard: true,
       }}
     >
       <Tab.Screen
@@ -108,9 +123,71 @@ function MainTabs() {
   );
 }
 
+type AuthState = 'loading' | 'authed' | 'unauthed';
+
 export default function AppNavigator() {
   const colors = useColors();
+  const navigation = useNavigation<any>();
+  const [authState, setAuthState] = useState<AuthState>('loading');
+
+  useEffect(() => {
+    let active = true;
+    // One listener for navigation only (App.tsx owns a separate one for
+    // notification/profile sync). Sign-in navigation stays with the auth
+    // screens; this listener only routes *out* on session death, and only
+    // when the current screen is outside the auth stack.
+    const { data: authListener } = supabase.auth.onAuthStateChange((event) => {
+      if (!active || event !== 'SIGNED_OUT') return;
+      if (shouldResetToLogin(navigation.getCurrentRoute()?.name)) {
+        navigation.reset({ index: 0, routes: [{ name: 'Login' }] });
+      }
+    });
+    (async () => {
+      try {
+        const { data, error } = await supabase.auth.getSession();
+        let userError: unknown = null;
+        let userErrorIsNetwork = false;
+        if (!error && data.session) {
+          try {
+            // A cached session is never trusted without server verification.
+            await supabase.auth.getUser();
+          } catch (verificationError) {
+            userError = verificationError;
+            userErrorIsNetwork = isNetworkAuthError(verificationError);
+          }
+        }
+        const check = {
+          hasSession: !!data.session,
+          sessionError: error,
+          userError,
+          userErrorIsNetwork,
+        };
+        if (shouldClearSession(check)) {
+          try {
+            await supabase.auth.signOut();
+          } catch {
+            // Best effort: the tokens are rejected either way.
+          }
+        }
+        if (!active) return;
+        const resolved = resolveInitialAuthState(check);
+        setAuthState(resolved);
+        if (resolved === 'authed' && !hasPendingRecoveryLink()) {
+          // A waiting recovery link owns the first navigation instead.
+          navigation.reset({ index: 0, routes: [{ name: 'MainTabs' }] });
+        }
+      } catch {
+        if (active) setAuthState('unauthed');
+      }
+    })();
+    return () => {
+      active = false;
+      authListener.subscription.unsubscribe();
+    };
+  }, [navigation]);
+
   return (
+    <View style={{ flex: 1 }}>
     <Stack.Navigator screenOptions={{ headerShown: false }}>
       <Stack.Screen name="Login" component={LoginScreen} />
       <Stack.Screen name="Register" component={RegisterScreen} />
@@ -167,6 +244,29 @@ export default function AppNavigator() {
         component={CalendarScreen}
         options={{ headerShown: false }}
       />
+      <Stack.Screen
+        name="Overdue"
+        component={OverdueScreen}
+        options={{ headerShown: false }}
+      />
     </Stack.Navigator>
+    {authState === 'loading' && (
+      <View
+        style={{
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          backgroundColor: colors.background,
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+      >
+        <AuthLogo />
+        <ActivityIndicator color={colors.primary} style={{ marginTop: 24 }} />
+      </View>
+    )}
+    </View>
   );
 }

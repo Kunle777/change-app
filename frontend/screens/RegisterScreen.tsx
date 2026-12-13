@@ -31,6 +31,9 @@ export default function RegisterScreen({ navigation }: Props) {
   const [formError, setFormError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
+  // Ref-based duplicate-tap guard: state alone cannot stop two taps that
+  // both read `busy === false` before either re-renders.
+  const busyRef = useRef(false);
 
   const clear = (key: keyof Errors) => setErrors((e) => ({ ...e, [key]: undefined }));
 
@@ -47,6 +50,8 @@ export default function RegisterScreen({ navigation }: Props) {
   async function handleRegister() {
     setFormError(null);
     if (!validate()) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setLoading(true);
     try {
       const fullName = name.trim();
@@ -71,11 +76,14 @@ export default function RegisterScreen({ navigation }: Props) {
     } catch (err) {
       setFormError(friendlyAuthError(err));
     } finally {
+      busyRef.current = false;
       setLoading(false);
     }
   }
 
   async function handleGoogle() {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setFormError(null);
     setGoogleLoading(true);
     try {
@@ -84,6 +92,7 @@ export default function RegisterScreen({ navigation }: Props) {
     } catch (err) {
       Alert.alert('Google sign-in', friendlyAuthError(err));
     } finally {
+      busyRef.current = false;
       setGoogleLoading(false);
     }
   }

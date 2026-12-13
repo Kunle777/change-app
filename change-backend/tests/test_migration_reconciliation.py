@@ -2,6 +2,7 @@ import importlib.util
 import os
 import re
 import unittest
+from unittest.mock import patch
 
 VERSIONS_DIR = os.path.join(os.path.dirname(__file__), "..", "alembic", "versions")
 REPLACEMENT = os.path.join(
@@ -42,14 +43,18 @@ def _parse_graph():
 
 
 class ReconciliationGraphTests(unittest.TestCase):
-    def test_single_head_is_the_policy_fix(self):
+    def test_single_head_contains_pending_reliability_migrations(self):
         revisions = _parse_graph()
         referenced = set()
         for downs in revisions.values():
             referenced.update(downs)
         heads = set(revisions) - referenced
-        self.assertEqual(heads, {"bad3ba06abc1"})
+        self.assertEqual(heads, {"c6a9e3d1b742"})
         self.assertEqual(revisions["bad3ba06abc1"], {"940c8deb1275"})
+        self.assertEqual(revisions["d9e8f7a6b5c4"], {"bad3ba06abc1"})
+        self.assertEqual(revisions["e4b7c2d9f1a3"], {"d9e8f7a6b5c4"})
+        self.assertEqual(revisions["f17a9d2c4b60"], {"e4b7c2d9f1a3"})
+        self.assertEqual(revisions["c6a9e3d1b742"], {"f17a9d2c4b60"})
 
     def test_merge_remains_reconciliation_point(self):
         revisions = _parse_graph()
@@ -88,6 +93,81 @@ class ReconciliationGraphTests(unittest.TestCase):
         )
         self.assertEqual(module.revision, "94c83df7bae6")
         self.assertEqual(module.down_revision, "b318d2f7c641")
+
+
+class LegacyFinancialCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.module = _load_module(
+            "legacy_financial_cleanup",
+            os.path.join(VERSIONS_DIR, "c814f9a1d70e_remove_savings_paystack.py"),
+        )
+
+    def test_upgrade_drops_only_legacy_savings_and_paystack_objects(self):
+        with (
+            patch.object(self.module.op, "drop_table") as drop_table,
+            patch.object(self.module.op, "drop_column") as drop_column,
+            patch.object(self.module.op, "execute") as execute,
+        ):
+            self.module.upgrade()
+
+        self.assertEqual(
+            [call.args[0] for call in drop_table.call_args_list],
+            [
+                "pending_deposits",
+                "savings_transactions",
+                "platform_revenue",
+                "savings_vaults",
+            ],
+        )
+        self.assertEqual(
+            [(call.args[0], call.args[1]) for call in drop_column.call_args_list],
+            [
+                ("feature_entitlements", "savings_enabled"),
+                ("users", "paystack_customer_code"),
+                ("users", "dva_account_number"),
+                ("users", "dva_bank_name"),
+                ("users", "dva_account_name"),
+                ("users", "paystack_recipient_code"),
+                ("users", "payout_bank_code"),
+                ("users", "payout_account_number"),
+                ("users", "payout_account_name"),
+                ("users", "kyc_verified_name"),
+                ("users", "kyc_status"),
+            ],
+        )
+        self.assertEqual(
+            [call.args[0] for call in execute.call_args_list],
+            [
+                "DROP TYPE IF EXISTS pending_deposit_status",
+                "DROP TYPE IF EXISTS transaction_type",
+                "DROP TYPE IF EXISTS transaction_status",
+                "DROP TYPE IF EXISTS vault_status",
+                "DROP TYPE IF EXISTS kyc_status",
+            ],
+        )
+
+    def test_downgrade_recreates_legacy_schema_without_database_access(self):
+        with (
+            patch.object(self.module.postgresql.ENUM, "create", autospec=True) as create_enum,
+            patch.object(self.module.op, "get_bind"),
+            patch.object(self.module.op, "add_column") as add_column,
+            patch.object(self.module.op, "create_table") as create_table,
+            patch.object(self.module.op, "create_index") as create_index,
+        ):
+            self.module.downgrade()
+
+        self.assertEqual(
+            [call.args[0] for call in create_table.call_args_list],
+            [
+                "savings_vaults",
+                "pending_deposits",
+                "savings_transactions",
+                "platform_revenue",
+            ],
+        )
+        self.assertEqual(create_enum.call_count, 5)
+        self.assertEqual(len(add_column.call_args_list), 11)
+        self.assertEqual(len(create_index.call_args_list), 6)
 
 
 class ReplacementMigrationTests(unittest.TestCase):

@@ -15,6 +15,8 @@ import unittest
 import uuid
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 os.environ.setdefault(
     "DATABASE_URL",
     "postgresql+asyncpg://test:test@127.0.0.1:5432/change_app_test",
@@ -59,6 +61,7 @@ async def _as_job(conn, job):
     RLS_TEST_DATABASE_URL,
     "Set RLS_TEST_DATABASE_URL to a disposable, migrated PostgreSQL test database",
 )
+@pytest.mark.postgres_integration
 class RLSEnforcementTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         if not TEST_DATABASE_NAME or "test" not in TEST_DATABASE_NAME.lower():

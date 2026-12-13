@@ -1,11 +1,11 @@
 import ssl
 from celery import Celery
-from dotenv import load_dotenv
 import os
 from celery.schedules import crontab
 
+from app.db_config import load_database_environment
 
-load_dotenv()
+load_database_environment()
 
 REDIS_URL = os.getenv("REDIS_URL")
 # Upstash (production) uses rediss:// and needs TLS options; a local redis://
@@ -34,10 +34,6 @@ if _USE_TLS:
     celery_app.conf.redis_backend_use_ssl = {"ssl_cert_reqs": ssl.CERT_REQUIRED}
 
 celery_app.conf.beat_schedule = {
-    "check-reminders-every-minute": {
-        "task": "app.tasks_celery.check_reminders",
-        "schedule": crontab(minute="*"),
-    },
     "spawn-recurring-tasks-hourly": {
         "task": "app.tasks_celery.spawn_recurring_task_job",
         "schedule": crontab(minute=0, hour="*"),

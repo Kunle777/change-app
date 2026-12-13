@@ -5,11 +5,28 @@ from typing import Any
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from app.tasks.models import TaskEvent, TaskEventOutbox, TaskEventType
 
 logger = logging.getLogger(__name__)
+
+
+def _record_outbox_failure(outbox: TaskEventOutbox, error: Exception) -> None:
+    outbox.attempts = (outbox.attempts or 0) + 1
+    outbox.last_error = type(error).__name__[:100]
+    outbox.last_attempted_at = datetime.now(timezone.utc)
+    if outbox.attempts >= 10:
+        logger.error(
+            "Task event %s has failed delivery %s times; it remains queued",
+            outbox.id,
+            outbox.attempts,
+        )
+    else:
+        logger.warning(
+            "Task event %s remains queued after delivery failure",
+            outbox.id,
+        )
 
 
 async def log_task_event(
@@ -78,7 +95,13 @@ async def deliver_task_event_outbox(db: AsyncSession, limit: int = 100) -> int:
     """Move queued events into the append-only log, retaining failed rows to retry."""
     result = await db.execute(
         select(TaskEventOutbox)
-        .order_by(TaskEventOutbox.created_at)
+        .order_by(
+            func.coalesce(
+                TaskEventOutbox.last_attempted_at,
+                TaskEventOutbox.created_at,
+            ),
+            TaskEventOutbox.created_at,
+        )
         .limit(limit)
         .with_for_update(skip_locked=True)
     )
@@ -123,13 +146,9 @@ async def deliver_task_event_outbox(db: AsyncSession, limit: int = 100) -> int:
                 await db.delete(outbox)
                 delivered += 1
             else:
-                outbox.attempts = (outbox.attempts or 0) + 1
-                outbox.last_error = type(error).__name__
-                logger.warning("Task event %s remains queued after an integrity error", outbox.id)
+                _record_outbox_failure(outbox, error)
         except Exception as error:
-            outbox.attempts = (outbox.attempts or 0) + 1
-            outbox.last_error = type(error).__name__[:100]
-            logger.warning("Task event %s remains queued after delivery failure", outbox.id)
+            _record_outbox_failure(outbox, error)
 
     await db.commit()
     return delivered

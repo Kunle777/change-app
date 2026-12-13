@@ -15,12 +15,21 @@ export interface Task {
   recurrence?: string | null;
   has_series?: boolean;
   occurrence_date?: string | null;
+  calendar_sync?: boolean;
   created_at: string;
   updated_at: string;
   priority_reminder: boolean;
 }
 
 export type TaskRecurrence = 'none' | 'daily' | 'weekly' | 'monthly';
+
+/** Partial values handed to Create Task for review; the user saves explicitly. */
+export interface TaskPrefill {
+  title: string;
+  due_date?: string;
+  time?: string;
+  priority?: string;
+}
 
 export interface SuggestedAction {
   type: string;

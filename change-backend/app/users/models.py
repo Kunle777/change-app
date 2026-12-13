@@ -4,7 +4,7 @@ from datetime import date, datetime
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy import Boolean, JSON, String, DateTime, Date, Integer, ForeignKey, Table,Enum as SQLEnum, func
-from app.database import Base 
+from app.db_base import Base
 
 # app/users/models.py — additions
 
@@ -24,6 +24,7 @@ class User(Base):
     fcm_token: Mapped[str] = mapped_column(nullable=True)
     phone: Mapped[str] = mapped_column(nullable=True)
     checkins_enabled: Mapped[bool] = mapped_column(server_default="true", default=True, nullable=False)
+    calendar_sync_enabled: Mapped[bool] = mapped_column(server_default="true", default=True, nullable=False)
     personal_memory_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
     ai_processing_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default="false", default=False
@@ -38,3 +39,12 @@ class User(Base):
     longest_streak: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     last_active_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     last_active_timezone: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class DeletedUserIdentity(Base):
+    __tablename__ = "deleted_user_identities"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    deleted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

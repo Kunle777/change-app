@@ -9,11 +9,11 @@ class CheckInCreate(BaseModel):
     mood: Optional[int] = Field(default=None, ge=1, le=5, description="Mood score mapped to 5 emojis: 1 (Very Bad) to 5 (Very Good)")
 
 class MorningCheckInCreate(CheckInCreate):
-    goal_today: Optional[str] = None
+    goal_today: Optional[str] = Field(default=None, max_length=4000)
 
 class EveningCheckInCreate(CheckInCreate):
-    reflection: Optional[str] = None
-    goal_status: Optional[str] = None
+    reflection: Optional[str] = Field(default=None, max_length=4000)
+    goal_status: Optional[str] = Field(default=None, max_length=100)
 
 class CheckInResponse(BaseModel):
         model_config = ConfigDict(from_attributes=True)

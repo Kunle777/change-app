@@ -1,9 +1,20 @@
 import { useEffect, useState } from 'react';
-import { Alert } from 'react-native';
+import { Alert, Linking } from 'react-native';
 import TaskActionSheet, { TaskActionKey } from './TaskActionSheet';
 import RescheduleSheet from './RescheduleSheet';
+import ConfirmDialog from '../ui/ConfirmDialog';
 import { cancelTask, notNowTask, rescheduleTask } from '../../services/tasks';
+import { scheduleFailureAlert, type ScheduleResult } from '../../services/notifications';
 import type { Task } from '../../types/task';
+
+function alertReminderFailure(reminder: ScheduleResult | null | undefined) {
+  const failure = scheduleFailureAlert(reminder ?? null);
+  if (!failure) return;
+  Alert.alert(failure.title, failure.message, [
+    ...(failure.showSettings ? [{ text: 'Open settings', onPress: () => Linking.openSettings() }] : []),
+    { text: 'OK' },
+  ]);
+}
 
 interface Props {
   task: Task | null;
@@ -19,6 +30,8 @@ const FRIENDLY_ERROR = "That didn't go through. Please try again in a moment.";
 export default function TaskActionsHost({ task, onClose, onChanged, onMarkDone, navigation }: Props) {
   const [current, setCurrent] = useState<Task | null>(null);
   const [sheet, setSheet] = useState<'actions' | 'reschedule' | null>(null);
+  const [confirmingCancel, setConfirmingCancel] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
 
   useEffect(() => {
     if (task) {
@@ -34,8 +47,11 @@ export default function TaskActionsHost({ task, onClose, onChanged, onMarkDone, 
 
   async function run(action: () => Promise<unknown>) {
     try {
-      await action();
+      const outcome = await action() as { reminder?: ScheduleResult | null } | null | undefined;
       onChanged();
+      if (outcome && typeof outcome === 'object' && 'reminder' in outcome) {
+        alertReminderFailure(outcome.reminder);
+      }
     } catch (error) {
       console.log('Task action failed:', error);
       Alert.alert('Something went wrong', FRIENDLY_ERROR);
@@ -89,39 +105,57 @@ export default function TaskActionsHost({ task, onClose, onChanged, onMarkDone, 
           { cancelable: true, onDismiss: onClose },
         );
       } else if (key === 'cancel') {
-        Alert.alert(
-          'Cancel this task?',
-          selectedTask.has_series
-            ? 'Only this occurrence is cancelled. The repeat continues.'
-            : 'It stays in your history.',
-          [
-            { text: 'Keep it', style: 'cancel', onPress: onClose },
-            {
-              text: 'Cancel task',
-              style: 'destructive',
-              onPress: () => {
-                onClose();
-                void run(() => cancelTask(selectedTask.id));
-              },
-            },
-          ],
-          { cancelable: true, onDismiss: onClose },
-        );
+        setConfirmingCancel(true);
       }
     }, MODAL_GAP_MS);
+  }
+
+  async function confirmCancelTask() {
+    const selectedTask = current;
+    if (!selectedTask || cancelling) return;
+    setCancelling(true);
+    try {
+      await run(() => cancelTask(selectedTask.id));
+    } finally {
+      setCancelling(false);
+      setConfirmingCancel(false);
+      onClose();
+    }
+  }
+
+  function dismissCancelConfirm() {
+    if (cancelling) return;
+    setConfirmingCancel(false);
+    onClose();
   }
 
   return (
     <>
       <TaskActionSheet visible={sheet === 'actions'} onDismiss={finish} onSelect={handleSelect} />
+      <ConfirmDialog
+        visible={confirmingCancel}
+        title="Cancel this task?"
+        message={
+          current?.has_series
+            ? 'Only this occurrence is cancelled. The repeat continues.'
+            : 'It stays in your history.'
+        }
+        confirmLabel="Cancel task"
+        cancelLabel="Keep it"
+        destructive
+        loading={cancelling}
+        onConfirm={() => void confirmCancelTask()}
+        onCancel={dismissCancelConfirm}
+      />
       <RescheduleSheet
         visible={sheet === 'reschedule'}
         task={current}
         onClose={finish}
         onSave={async (dueDate, reminderTime) => {
           if (!current) return;
-          await rescheduleTask(current.id, dueDate, reminderTime);
+          const { reminder } = await rescheduleTask(current.id, dueDate, reminderTime);
           onChanged();
+          alertReminderFailure(reminder);
         }}
       />
     </>

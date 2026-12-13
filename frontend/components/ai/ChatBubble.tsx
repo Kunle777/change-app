@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { ActivityIndicator, Text, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import ElvynMascot from '../ElvynMascot';
@@ -20,7 +21,7 @@ type Props = {
   onSpeechToggle: (message: ChatMessage) => void;
 };
 
-export default function ChatBubble({ message, showAvatar, busy, speechState, onConfirm, onReject, onRetry, onSpeechToggle }: Props) {
+function ChatBubble({ message, showAvatar, busy, speechState, onConfirm, onReject, onRetry, onSpeechToggle }: Props) {
   const colors = useColors();
   const isUser = message.role === 'user';
   // P0-B last line of defense: tool-shaped assistant text never renders,
@@ -131,3 +132,8 @@ export default function ChatBubble({ message, showAvatar, busy, speechState, onC
     </View>
   );
 }
+
+// Memoized: the list re-renders on every keystroke, and rows must only
+// update when their own message or state actually changes. The screen
+// passes stable callbacks so this comparison holds.
+export default memo(ChatBubble);

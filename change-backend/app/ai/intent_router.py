@@ -147,6 +147,19 @@ _ACTION_CUE = re.compile(
     r"|\b(set|change|mark) .{0,30}\bpriority\b",
     re.I,
 )
+_COMPLETION_CUE = re.compile(
+    r"\bmark(?:ed|ing)?\b.{0,30}\b(done|complete[d]?|finished)\b"
+    r"|\bcheck(?:ed|ing)?\s+off\b"
+    r"|\b(?:i(?:'ve| have)?\s+)?(?:finished|completed)\b"
+    r"|\bi(?:'m| am)\s+done with\b",
+    re.I,
+)
+_COMPLETION_HEDGE = re.compile(
+    r"\b(almost|nearly|not quite|halfway|still|yet to|about to|going to|"
+    r"might|may|maybe|planning to|plan to|want to|need to|have to|"
+    r"should|must|will|soon)\b.{0,20}\b(done|finish|complete)",
+    re.I,
+)
 _WANT_NEED_FRAMING = re.compile(r"\bi (?:want|need) to\b", re.I)
 # Nouns and date/time cues that turn "I want/need to <do something>" into a
 # scheduling request ("I need to read on C Sharp for December 13 at 4 PM").
@@ -195,6 +208,8 @@ def is_action_request(message: str) -> bool:
     """
     text = message or ""
     if _ACTION_CUE.search(text):
+        return True
+    if _COMPLETION_CUE.search(text) and not _COMPLETION_HEDGE.search(text):
         return True
     return bool(
         _WANT_NEED_FRAMING.search(text) and _SCHEDULING_FRAME.search(text)

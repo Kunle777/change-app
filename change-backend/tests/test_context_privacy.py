@@ -67,7 +67,7 @@ def bound_values(statement):
 
 class RetrievalPrivacyTests(unittest.IsolatedAsyncioTestCase):
     async def test_memory_off_blocks_before_any_embedding_or_search(self):
-        with patch.object(retrieval, "memory_access", AsyncMock(return_value=MemoryAccess(False, "memory_off"))), \
+        with patch.object(retrieval, "lock_memory_access", AsyncMock(return_value=MemoryAccess(False, "memory_off"))), \
              patch.object(retrieval, "embed_texts", AsyncMock()) as embed, \
              patch.object(retrieval, "search_by_vector", AsyncMock()) as search:
             result = await retrieval.retrieve_memories(
@@ -80,7 +80,7 @@ class RetrievalPrivacyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("turned off", retrieval.memory_prompt_section(result))
 
     async def test_ai_disabled_account_is_blocked_too(self):
-        with patch.object(retrieval, "memory_access", AsyncMock(return_value=MemoryAccess(False, "ai_disabled"))):
+        with patch.object(retrieval, "lock_memory_access", AsyncMock(return_value=MemoryAccess(False, "ai_disabled"))):
             result = await retrieval.retrieve_memories(
                 CapturingDB(), user_id=USER, question="remember when I said", intent="recall", needed=True
             )
@@ -93,7 +93,7 @@ class RetrievalPrivacyTests(unittest.IsolatedAsyncioTestCase):
             {"similarity": 0.85, "source_id": "other", "source_type": "brain_dump",
              "content": "older entry", "source_created_at": NOW},
         ])
-        with patch.object(retrieval, "memory_access", AsyncMock(return_value=MemoryAccess(True, "ok"))), \
+        with patch.object(retrieval, "lock_memory_access", AsyncMock(return_value=MemoryAccess(True, "ok"))), \
              patch.object(retrieval, "embed_texts", AsyncMock(return_value=[[0.0] * 3])), \
              patch.object(retrieval, "search_by_vector", search):
             result = await retrieval.retrieve_memories(

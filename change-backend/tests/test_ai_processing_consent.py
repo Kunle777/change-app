@@ -177,6 +177,20 @@ class AIGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(both_on.allowed)
 
 
+class LockedConsentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_final_provider_gate_locks_and_rechecks_consent(self):
+        db = RecordingDB(row=(False, True))
+
+        access = await policy.lock_ai_processing_access(db, USER)
+
+        self.assertFalse(access.allowed)
+        self.assertEqual(access.reason, "consent_off")
+        self.assertEqual(len(db.statements), 1)
+        sql = db.sql()
+        self.assertIn("for share of u", sql)
+        self.assertIn("ai_processing_enabled", sql)
+
+
 class ConsentSettingsTests(unittest.IsolatedAsyncioTestCase):
     async def test_disabling_ai_processing_deletes_nothing(self):
         db = RecordingDB()
@@ -352,7 +366,7 @@ class ConsentMigrationTests(unittest.TestCase):
                 down_revisions.update(re.findall(r"[\"']([0-9a-z_]+)[\"']", match.group(1)))
         down_revisions.discard("None")
         heads = revisions - down_revisions
-        self.assertEqual(heads, {"bad3ba06abc1"})
+        self.assertEqual(heads, {"c6a9e3d1b742"})
 
 
 if __name__ == "__main__":

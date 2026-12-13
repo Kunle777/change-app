@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -38,8 +38,11 @@ export default function DumpDetailSheet({
   const [editing, setEditing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const parseInFlight = useRef(false);
+
   async function handleTurnIntoTask() {
-    if (!dump) return;
+    if (!dump || parseInFlight.current) return;
+    parseInFlight.current = true;
     setLoading(true);
     setChecked(false);
     setError(null);
@@ -52,11 +55,15 @@ export default function DumpDetailSheet({
     } finally {
       setChecked(true);
       setLoading(false);
+      parseInFlight.current = false;
     }
   }
 
+  const confirmInFlight = useRef(false);
+
   async function handleConfirm() {
-    if (!dump || !suggestion) return;
+    if (!dump || !suggestion || confirmInFlight.current) return;
+    confirmInFlight.current = true;
     setLoading(true);
     setError(null);
     try {
@@ -68,6 +75,7 @@ export default function DumpDetailSheet({
       setError(CONVERT_ERROR);
     } finally {
       setLoading(false);
+      confirmInFlight.current = false;
     }
   }
 

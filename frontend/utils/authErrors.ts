@@ -1,9 +1,16 @@
+export function isNetworkAuthError(err: unknown): boolean {
+  const e = err as { message?: string; name?: string } | null;
+  return e?.name === 'AuthRetryableFetchError' || /network request failed|failed to fetch/i.test(e?.message ?? '');
+}
+
 export function friendlyAuthError(err: unknown): string {
   const e = err as { message?: string; code?: string; name?: string } | null;
-  console.log('[auth]', err); 
+  // Log the shape, never the object: raw auth errors can carry emails,
+  // URL-derived text, or provider messages that must not hit device logs.
+  console.log('[auth]', e?.code ?? e?.name ?? 'unknown');
   const msg = e?.message ?? '';
 
-  if (e?.name === 'AuthRetryableFetchError' || /network request failed|failed to fetch/i.test(msg))
+  if (isNetworkAuthError(err))
     return "Can't connect. Check your internet and try again.";
 
   switch (e?.code) {

@@ -18,16 +18,22 @@ USER = uuid.uuid4()
 
 
 class EnsureDB:
-    def __init__(self, selects=(), commit_errors=()):
+    def __init__(self, selects=(), commit_errors=(), deleted_identity=False):
         self.selects = list(selects)
         self.commit_errors = list(commit_errors)
+        self.deleted_identity = deleted_identity
         self.statements = []
         self.added = []
         self.commits = 0
         self.rollbacks = 0
 
     async def execute(self, statement, params=None):
-        self.statements.append((str(statement), params or {}))
+        statement_text = str(statement)
+        self.statements.append((statement_text, params or {}))
+        if "DELETED_USER_IDENTITIES" in statement_text.upper():
+            return SimpleNamespace(
+                scalar_one_or_none=lambda: USER if self.deleted_identity else None
+            )
         return SimpleNamespace(
             scalar_one_or_none=lambda: (
                 self.selects.pop(0) if self.selects else None
@@ -81,7 +87,22 @@ class EnsureProfileTests(unittest.IsolatedAsyncioTestCase):
                 users_routers.EnsureProfileRequest(), valid_credentials(), db
             )
         self.assertIn("set_config('app.current_user_id'", db.statements[0][0])
-        self.assertIn("FROM users", db.statements[1][0])
+        self.assertIn("PG_ADVISORY_XACT_LOCK", db.statements[1][0].upper())
+        self.assertIn("DELETED_USER_IDENTITIES", db.statements[2][0].upper())
+        self.assertIn("FROM users", db.statements[3][0])
+
+    async def test_deleted_identity_cannot_recreate_profile(self):
+        db = EnsureDB(deleted_identity=True)
+        with decoded_as(USER):
+            with self.assertRaises(HTTPException) as raised:
+                await users_routers.ensure_my_profile(
+                    users_routers.EnsureProfileRequest(),
+                    valid_credentials(),
+                    db,
+                )
+        self.assertEqual(raised.exception.status_code, 410)
+        self.assertEqual(db.added, [])
+        self.assertEqual(db.commits, 0)
 
     async def test_creates_missing_profile_with_name(self):
         db = EnsureDB(selects=[None])

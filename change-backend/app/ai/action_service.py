@@ -311,7 +311,9 @@ async def confirm_pending_action(
         }
 
     try:
-        outcome = await execute_tool(db, user, pending.tool_name, pending.arguments)
+        outcome = await execute_tool(
+            db, user, pending.tool_name, pending.arguments, from_pending=True
+        )
         if outcome.get("status") == "error":
             await db.rollback()
             return {"status": "error", "retryable": True}

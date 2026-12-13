@@ -159,7 +159,13 @@ class DeletionFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["already_deleted"])
         self.assertEqual(result["tables"], {})
         self.assertEqual(db.deleted_tables(), [])
-        self.assertEqual(db.commits, 0)
+        self.assertEqual(db.commits, 1)
+        self.assertTrue(
+            any(
+                "insert into deleted_user_identities" in statement.lower()
+                for statement, _ in db.statements
+            )
+        )
 
     async def test_partial_failure_rolls_back_and_reports_retryable(self):
         db = ScriptedDB(fail_on_call=4)
