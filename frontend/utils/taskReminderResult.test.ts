@@ -78,10 +78,14 @@ jest.mock('../services/api', () => ({
   api: { get: jest.fn(), post: jest.fn(), delete: jest.fn() },
 }));
 jest.mock('../services/taskEvents', () => ({ recordTaskEvent: jest.fn() }));
-jest.mock('../utils/localDate', () => ({ localTimeZone: () => 'Africa/Lagos' }));
+jest.mock('../utils/localDate', () => {
+  const actual = jest.requireActual('../utils/localDate');
+  return { ...actual, localTimeZone: () => 'Africa/Lagos' };
+});
 
 import * as Notifications from 'expo-notifications';
 import type { Task } from '../types/task';
+import * as tasksModule from '../services/tasks';
 import {
   cancelTask,
   completeTask,
@@ -95,6 +99,10 @@ import { removeTaskFromCalendar, syncTaskToCalendar } from '../services/calendar
 
 const expo = jest.mocked(Notifications);
 const fetchMock = jest.spyOn(globalThis, 'fetch');
+// Mutations fire-and-forget the daily-reminder refresh, which reads today's
+// tasks through this same module instance. Pin it to empty so the refresh
+// consumes no fetch mocks and schedules nothing in these tests.
+jest.spyOn(tasksModule, 'getTasksByDate').mockResolvedValue([]);
 const removeFromCalendarMock = jest.mocked(removeTaskFromCalendar);
 const syncToCalendarMock = jest.mocked(syncTaskToCalendar);
 

@@ -5,6 +5,7 @@ import { getAuthHeader } from './supabase';
 const AI_UNAVAILABLE = "Elvyn's AI is temporarily unavailable. Please try again shortly.";
 import {
   cancelTaskReminder,
+  refreshDailyOutstandingReminder,
   rescheduleTaskReminder,
   scheduleTaskReminder,
   type ScheduleResult,
@@ -54,6 +55,7 @@ export async function createTask(input: TaskInput): Promise<TaskMutationResult> 
   const reminder = task.reminder_time
     ? await scheduleTaskReminder(task.id, task.title, new Date(task.reminder_time), task.priority_reminder)
     : null;
+  void refreshDailyOutstandingReminder();
   return { task, reminder };
 }
 
@@ -74,6 +76,7 @@ export async function updateTask(taskId: string, input: Partial<TaskInput>): Pro
     task.reminder_time ? new Date(task.reminder_time) : null,
     task.priority_reminder,
   );
+  void refreshDailyOutstandingReminder();
   return { task, reminder };
 }
 
@@ -82,6 +85,7 @@ export async function deleteTask(taskId: string) {
   const response = await api.delete(`/api/tasks/${taskId}`, { headers });
   await cancelTaskReminder(taskId);
   await removeTaskFromCalendar(taskId);
+  void refreshDailyOutstandingReminder();
   return response.data;
 }
 
@@ -159,6 +163,7 @@ export async function notNowTask(
 
   await cancelTaskReminder(taskId);
   const reminder = await scheduleTaskReminder(task.id, task.title, snoozedUntil, task.priority_reminder);
+  void refreshDailyOutstandingReminder();
 
   return { task, reminder };
 }
@@ -183,6 +188,7 @@ export async function rescheduleTask(
   const task: Task = await res.json();
 
   const reminder = await rescheduleTaskReminder(taskId, task.title, reminderTime ?? null, task.priority_reminder);
+  void refreshDailyOutstandingReminder();
   if (task.calendar_sync) {
     try {
       await syncTaskToCalendar(task);
@@ -207,6 +213,7 @@ export async function completeTask(taskId: string): Promise<Task> {
 
   await cancelTaskReminder(taskId);
   await removeTaskFromCalendar(taskId);
+  void refreshDailyOutstandingReminder();
 
   return task;
 }
@@ -220,6 +227,7 @@ export async function cancelTask(taskId: string): Promise<Task> {
   const task: Task = await res.json();
   await cancelTaskReminder(taskId);
   await removeTaskFromCalendar(taskId);
+  void refreshDailyOutstandingReminder();
   return task;
 }
 

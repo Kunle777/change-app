@@ -26,8 +26,6 @@ from contextvars import ContextVar
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.request_metrics import note_query
-
 logger = logging.getLogger(__name__)
 
 USER_CONTEXT_KEY = "app.current_user_id"
@@ -129,22 +127,18 @@ class RLSAwareSession(AsyncSession):
 
     async def execute(self, *args, **kwargs):
         await self._restamp_if_needed()
-        note_query()
         return await super().execute(*args, **kwargs)
 
     async def refresh(self, *args, **kwargs):
         await self._restamp_if_needed()
-        note_query()
         return await super().refresh(*args, **kwargs)
 
     async def scalar(self, *args, **kwargs):
         await self._restamp_if_needed()
-        note_query()
         return await super().scalar(*args, **kwargs)
 
     async def scalars(self, *args, **kwargs):
         await self._restamp_if_needed()
-        note_query()
         return await super().scalars(*args, **kwargs)
 
     async def flush(self, *args, **kwargs):
@@ -152,8 +146,6 @@ class RLSAwareSession(AsyncSession):
         return await super().flush(*args, **kwargs)
 
     async def get(self, *args, **kwargs):
-        # Deliberately uncounted: identity-map hits issue no SQL, so a flat
-        # increment would over-report. Services rarely use get() on hot paths.
         await self._restamp_if_needed()
         return await super().get(*args, **kwargs)
 

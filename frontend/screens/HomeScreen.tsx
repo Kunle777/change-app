@@ -11,25 +11,23 @@ import TaskRow from '../components/tasks/TaskRow';
 import TopRefreshBar from '../components/ui/TopRefreshBar';
 import { createRefreshController, useRefreshActive } from '../utils/refreshController';
 import { getMyProfile } from '../services/users';
-import { getTodayCheckinStatus, submitEveningCheckin, submitMorningCheckin } from '../services/checkins';
-import { getOverdueTasks, getTasksByDate, getUndatedTasks } from '../services/tasks';
+import { getTodayCheckinStatus } from '../services/checkins';
+import { getCalendarDates, getOverdueTasks, getTasksByDate, getUndatedTasks } from '../services/tasks';
 import { useTaskCompletion } from '../hooks/useTaskCompletion';
 import { localDateString } from '../utils/localDate';
-import { excludeById, sortByPriorityThenTime, splitTodayTasks } from '../utils/homeTasks';
+import { excludeById, sortByPriorityThenTime, splitScheduledUnscheduled, splitTodayTasks } from '../utils/homeTasks';
 import { getEveningPrompt, getMorningPrompt } from './ElvynContextPrompt';
 import { useColors } from '../theme/colors';
 import type { Task } from '../types/task';
 
-const MOODS = [
-  { label: 'Good', emoji: '🙂', value: 4 },
-  { label: 'Okay', emoji: '😐', value: 3 },
-  { label: 'Not great', emoji: '🙁', value: 2 },
-];
-
 const getTimeOfDay = (): 'morning' | 'evening' => (new Date().getHours() < 12 ? 'morning' : 'evening');
 
-// Compact preview on Home; the full list lives on the Overdue screen.
-const OVERDUE_PREVIEW_LIMIT = 5;
+// Summary only on Home; the small fetch still dedupes midnight-boundary
+// tasks out of the Today list. The full list lives on the Overdue screen.
+const OVERDUE_SYNC_LIMIT = 5;
+
+// Calendar strip: today plus the next six days.
+const CALENDAR_STRIP_DAYS = 7;
 
 function getGreeting() {
   const h = new Date().getHours();
@@ -86,8 +84,7 @@ export default function HomeScreen({ navigation }: any) {
   const [undatedLoaded, setUndatedLoaded] = useState(false);
   const [undatedTasksError, setUndatedTasksError] = useState(false);
   const [checkInStatus, setCheckInStatus] = useState<CheckInStatus | null>(null);
-  const [checkingIn, setCheckingIn] = useState(false);
-  const [checkInFailed, setCheckInFailed] = useState(false);
+  const [dotDates, setDotDates] = useState<string[]>([]);
   const refresh = useMemo(() => createRefreshController(), []);
   const refreshing = useRefreshActive(refresh);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -111,7 +108,7 @@ export default function HomeScreen({ navigation }: any) {
       setUndatedTasksError(false);
       setLoadFailed(false);
       // Secondary sections load independently: one failure must not blank Home.
-      void getOverdueTasks(OVERDUE_PREVIEW_LIMIT)
+      void getOverdueTasks(OVERDUE_SYNC_LIMIT)
         .then((result) => {
           setOverdueTasks(result.tasks);
           setOverdueCount(result.count);
@@ -129,6 +126,12 @@ export default function HomeScreen({ navigation }: any) {
         })
         .catch(() => setUndatedTasksError(true))
         .finally(() => setUndatedLoaded(true));
+      const now = new Date();
+      void getCalendarDates(now.getFullYear(), now.getMonth() + 1)
+        .then(setDotDates)
+        .catch((error) => {
+          console.log('Home calendar dots load failed:', error);
+        });
     } catch (error) {
       console.log('Home load failed:', error);
       setLoadFailed(true);
@@ -146,22 +149,6 @@ export default function HomeScreen({ navigation }: any) {
     void refresh.run(loadAll);
   }
 
-  async function handleQuickMood(mood: number) {
-    if (checkingIn) return;
-    setCheckingIn(true);
-    setCheckInFailed(false);
-    try {
-      if (timeOfDay === 'morning') await submitMorningCheckin(mood, '');
-      else await submitEveningCheckin(mood, '', null);
-      await refresh.run(loadAll);
-    } catch (e) {
-      console.log('Quick check-in failed:', e);
-      setCheckInFailed(true);
-    } finally {
-      setCheckingIn(false);
-    }
-  }
-
   const total = tasks.length;
   const done = tasks.filter((t) => t.status === 'completed').length;
   const remaining = total - done;
@@ -171,17 +158,75 @@ export default function HomeScreen({ navigation }: any) {
   const { active: activeToday, completed: completedToday } = splitTodayTasks(
     excludeById(tasks, overdueTasks),
   );
-  const orderedToday = sortByPriorityThenTime(activeToday);
+  const { scheduled: scheduledToday, unscheduled: timelessToday } =
+    splitScheduledUnscheduled(activeToday);
+  const orderedScheduled = sortByPriorityThenTime(scheduledToday);
+  // Unscheduled stays prominent: timeless tasks due today plus dateless ones.
+  const unscheduledList = sortByPriorityThenTime(
+    excludeById([...timelessToday, ...undatedTasks], overdueTasks),
+  );
+  // Never show an empty scheduled section as "no plans" when unscheduled
+  // tasks exist; the calm empty state only shows when both are empty.
+  const hideScheduled =
+    todayLoaded &&
+    orderedScheduled.length === 0 &&
+    completedToday.length === 0 &&
+    unscheduledList.length > 0;
 
+  const stripDays = useMemo(() => {
+    const days: { key: string; weekday: string; day: number; hasPlans: boolean; isToday: boolean }[] = [];
+    const base = new Date();
+    const dots = new Set(dotDates);
+    for (let offset = 0; offset < CALENDAR_STRIP_DAYS; offset++) {
+      const date = new Date(base.getFullYear(), base.getMonth(), base.getDate() + offset);
+      const key = localDateString(date);
+      days.push({
+        key,
+        weekday: date.toLocaleDateString(undefined, { weekday: 'narrow' }),
+        day: date.getDate(),
+        hasPlans: dots.has(key),
+        isToday: offset === 0,
+      });
+    }
+    return days;
+  }, [dotDates]);
+  const upcomingPlannedDays = stripDays.filter((day) => !day.isToday && day.hasPlans).length;
+
+  // Calmer cards: depth from a soft shadow instead of a hard border.
   const card = {
     backgroundColor: colors.surface,
     marginHorizontal: gutter,
     marginBottom: 12 * scale,
     borderRadius: 20 * scale,
     padding: 16 * scale,
-    borderWidth: 1,
-    borderColor: colors.border,
+    elevation: 2,
+    shadowColor: colors.text,
+    shadowOpacity: 0.06,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
   } as const;
+
+  const scheduledRemaining = orderedScheduled.length;
+
+  const createTaskButton = (
+    <TouchableOpacity
+      onPress={() => navigation.navigate('CreateTask')}
+      accessibilityRole="button"
+      accessibilityLabel="Create task"
+      style={{
+        minHeight: 44,
+        backgroundColor: colors.primary,
+        borderRadius: 14,
+        paddingHorizontal: 15 * scale,
+        paddingVertical: 12 * scale,
+        alignItems: 'center',
+        justifyContent: 'center',
+        marginTop: 12 * scale,
+      }}
+    >
+      <AppText variant="body" style={{ color: colors.background, fontWeight: '600' }}>+ Create task</AppText>
+    </TouchableOpacity>
+  );
 
   const handlers = (item: Task) => ({
     onPress: () => navigation.navigate('TaskDetail', { taskId: item.id }),
@@ -238,6 +283,30 @@ export default function HomeScreen({ navigation }: any) {
                 </AppText>
               )}
             </View>
+            {checkInStatus?.checkins_enabled && (
+              <TouchableOpacity
+                onPress={() => navigation.navigate('CheckIn', { type: timeOfDay })}
+                accessibilityRole="button"
+                accessibilityLabel={alreadyCheckedIn ? 'Check-in done, open check-in' : 'Open check-in'}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  backgroundColor: 'rgba(255,255,255,0.12)',
+                  borderRadius: 999,
+                  paddingHorizontal: 12 * scale,
+                  paddingVertical: 8 * scale,
+                  marginLeft: 8 * scale,
+                  flexShrink: 0,
+                }}
+              >
+                <AppText variant="body" style={{ color: '#fff', fontWeight: '600' }}>
+                  {timeOfDay === 'morning' ? '☀️ Check-in' : '🌙 Check-in'}
+                </AppText>
+                {alreadyCheckedIn && (
+                  <Ionicons name="checkmark-circle" size={18 * scale} color="#fff" style={{ marginLeft: 4 * scale }} />
+                )}
+              </TouchableOpacity>
+            )}
           </View>
 
           <View
@@ -286,6 +355,7 @@ export default function HomeScreen({ navigation }: any) {
               ...card,
               marginTop: -24 * scale,
               backgroundColor: colors.lavenderSurface,
+              borderWidth: 1,
               borderColor: colors.danger,
               flexDirection: 'row',
               alignItems: 'center',
@@ -357,73 +427,112 @@ export default function HomeScreen({ navigation }: any) {
           )}
         </View>
 
-        {/* Today's Tasks */}
+        {/* Today's Tasks (scheduled) */}
+        {!hideScheduled && (
+          <View style={card}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 6 }}>
+              <IconTile name="list-outline" color={colors.primary} bg={colors.primarySoft} size={tileSize} />
+              <AppText variant="title" style={{ color: colors.text, flex: 1, minWidth: 0, marginLeft: 12 * scale }}>
+                Today&apos;s Tasks
+              </AppText>
+              {scheduledRemaining > 0 && (
+                <Pill label={`${scheduledRemaining} left`} bg={colors.primarySoft} color={colors.primary} scale={scale} />
+              )}
+            </View>
+
+            {!todayLoaded ? (
+              <AppText variant="body" style={{ color: colors.textMuted, paddingVertical: 12 * scale }}>
+                Loading today&apos;s tasks…
+              </AppText>
+            ) : orderedScheduled.length === 0 && completedToday.length === 0 ? (
+              <AppText variant="body" style={{ color: colors.textMuted, paddingVertical: 12 * scale }}>
+                No tasks today.
+              </AppText>
+            ) : (
+              <>
+                {orderedScheduled.length === 0 ? (
+                  <AppText variant="body" style={{ color: colors.textMuted, paddingVertical: 12 * scale }}>
+                    Everything done. Enjoy the clear slate.
+                  </AppText>
+                ) : (
+                  orderedScheduled.map((item) => (
+                    <TaskRow key={item.id} task={item} textVariant="body" {...handlers(item)} />
+                  ))
+                )}
+                {completedToday.length > 0 && (
+                  <View style={{ marginTop: 10 * scale }}>
+                    <AppText
+                      variant="body"
+                      style={{ color: colors.textMuted, fontWeight: '700', marginBottom: 2 * scale }}
+                    >
+                      Completed ({completedToday.length})
+                    </AppText>
+                    {completedToday.map((item) => (
+                      <TaskRow key={item.id} task={item} textVariant="body" {...handlers(item)} />
+                    ))}
+                  </View>
+                )}
+              </>
+            )}
+
+            {createTaskButton}
+          </View>
+        )}
+
+        {/* Unscheduled Tasks (prominent: timeless plus dateless). Hidden
+            entirely when empty — except on load error, where the retry must
+            stay reachable. */}
+        {(undatedTasksError || unscheduledList.length > 0) && (
         <View style={card}>
           <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 6 }}>
-            <IconTile name="list-outline" color={colors.primary} bg={colors.primarySoft} size={tileSize} />
+            <IconTile name="time-outline" color={colors.accent} bg={colors.warmSurface} size={tileSize} />
             <AppText variant="title" style={{ color: colors.text, flex: 1, minWidth: 0, marginLeft: 12 * scale }}>
-              Today&apos;s Tasks
+              Unscheduled Tasks
             </AppText>
-            {remaining > 0 && (
-              <Pill label={`${remaining} left`} bg={colors.primarySoft} color={colors.primary} scale={scale} />
+            {unscheduledList.length > 0 && (
+              <Pill label={`${unscheduledList.length}`} bg={colors.warmSurface} color={colors.accent} scale={scale} />
             )}
           </View>
+          <AppText variant="body" style={{ color: colors.textMuted, marginBottom: 6 * scale }}>
+            No fixed time — still important.
+          </AppText>
 
-          {!todayLoaded ? (
+          {!todayLoaded || !undatedLoaded ? (
             <AppText variant="body" style={{ color: colors.textMuted, paddingVertical: 12 * scale }}>
-              Loading today&apos;s tasks…
+              Loading unscheduled tasks…
             </AppText>
-          ) : orderedToday.length === 0 && completedToday.length === 0 ? (
-            <AppText variant="body" style={{ color: colors.textMuted, paddingVertical: 12 * scale }}>
-              No tasks today.
-            </AppText>
-          ) : (
+          ) : undatedTasksError ? (
             <>
-              {orderedToday.length === 0 ? (
-                <AppText variant="body" style={{ color: colors.textMuted, paddingVertical: 12 * scale }}>
-                  Everything done. Enjoy the clear slate.
-                </AppText>
-              ) : (
-                orderedToday.map((item) => (
-                  <TaskRow key={item.id} task={item} textVariant="body" {...handlers(item)} />
-                ))
-              )}
-              {completedToday.length > 0 && (
-                <View style={{ marginTop: 10 * scale }}>
-                  <AppText
-                    variant="body"
-                    style={{ color: colors.textMuted, fontWeight: '700', marginBottom: 2 * scale }}
-                  >
-                    Completed ({completedToday.length})
-                  </AppText>
-                  {completedToday.map((item) => (
-                    <TaskRow key={item.id} task={item} textVariant="body" {...handlers(item)} />
-                  ))}
-                </View>
-              )}
+              <AppText variant="body" style={{ color: colors.danger, paddingVertical: 12 * scale }}>
+                Couldn&apos;t load unscheduled tasks.
+              </AppText>
+              <TouchableOpacity
+                onPress={() => refresh.run(loadAll)}
+                accessibilityRole="button"
+                accessibilityLabel="Retry unscheduled tasks"
+                style={{ alignSelf: 'flex-start', marginBottom: 8 * scale }}
+              >
+                <AppText variant="body" style={{ color: colors.primary, fontWeight: '600' }}>Retry</AppText>
+              </TouchableOpacity>
             </>
+          ) : (
+            unscheduledList.map((item) => (
+              <TaskRow
+                key={item.id}
+                task={item}
+                textVariant="body"
+                actionLabel="Schedule"
+                onAction={() => navigation.navigate('CreateTask', { taskId: item.id })}
+                {...handlers(item)}
+              />
+            ))
           )}
 
-          <TouchableOpacity
-            onPress={() => navigation.navigate('CreateTask')}
-            accessibilityRole="button"
-            accessibilityLabel="Create task"
-            style={{
-              minHeight: 44,
-              backgroundColor: colors.primary,
-              borderRadius: 14,
-              paddingHorizontal: 15 * scale,
-              paddingVertical: 12 * scale,
-              alignItems: 'center',
-              justifyContent: 'center',
-              marginTop: 12 * scale,
-            }}
-          >
-            <AppText variant="body" style={{ color: colors.background, fontWeight: '600' }}>+ Create task</AppText>
-          </TouchableOpacity>
+          {hideScheduled && createTaskButton}
         </View>
+        )}
 
-        {/* Overdue */}
+        {/* Overdue summary (compact; the full list lives on its own screen) */}
         {(overdueCount > 0 || overdueError) && overdueLoaded && (
           <View style={card}>
             <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 6 }}>
@@ -436,7 +545,7 @@ export default function HomeScreen({ navigation }: any) {
               )}
             </View>
 
-            {overdueError && (
+            {overdueError ? (
               <TouchableOpacity
                 onPress={() => void refresh.run(loadAll)}
                 accessibilityRole="button"
@@ -447,21 +556,27 @@ export default function HomeScreen({ navigation }: any) {
                   Couldn&apos;t load overdue tasks. Tap to retry.
                 </AppText>
               </TouchableOpacity>
-            )}
-            {overdueTasks.map((item) => (
-              <TaskRow key={item.id} task={item} textVariant="body" {...handlers(item)} />
-            ))}
-            {overdueCount > 0 && (
-              <TouchableOpacity
-                onPress={() => navigation.navigate('Overdue')}
-                accessibilityRole="button"
-                accessibilityLabel={`View all ${overdueCount} overdue tasks`}
-                style={{ minHeight: 44, justifyContent: 'center', marginTop: 4 * scale }}
-              >
-                <AppText variant="body" style={{ color: colors.primary, fontWeight: '600', textAlign: 'right' }}>
-                  View all {overdueCount} →
+            ) : (
+              <>
+                <AppText variant="body" style={{ color: colors.textMuted, paddingVertical: 6 * scale }}>
+                  {overdueCount === 1
+                    ? "1 task slipped by. No pressure — review it when you're ready."
+                    : `${overdueCount} tasks slipped by. No pressure — review them when you're ready.`}
                 </AppText>
-              </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={() => navigation.navigate('Overdue')}
+                  accessibilityRole="button"
+                  accessibilityLabel="Review overdue tasks"
+                  style={{ minHeight: 44, justifyContent: 'center', marginTop: 4 * scale }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end' }}>
+                    <AppText variant="body" style={{ color: colors.primary, fontWeight: '600' }}>
+                      Review Overdue Tasks
+                    </AppText>
+                    <Ionicons name="arrow-forward" size={16} color={colors.primary} style={{ marginLeft: 4 * scale }} />
+                  </View>
+                </TouchableOpacity>
+              </>
             )}
           </View>
         )}
@@ -499,130 +614,65 @@ export default function HomeScreen({ navigation }: any) {
           </View>
         </TouchableOpacity>
 
-        {/* Check-in */}
-        {checkInStatus?.checkins_enabled && (
-          <View style={{ ...card, backgroundColor: colors.warmSurface, borderColor: colors.warmBorder }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-              <IconTile name="happy-outline" color={colors.accent} bg={colors.surface} size={tileSize} />
-              <View style={{ marginLeft: 12 * scale, flex: 1, minWidth: 0 }}>
-                <AppText variant="title" style={{ color: colors.text }}>Check-in</AppText>
-                <AppText variant="body" style={{ color: colors.textMuted, marginTop: 2 * scale }}>
-                  {alreadyCheckedIn
-                    ? 'You checked in today. Nice.'
-                    : `How are you feeling this ${timeOfDay === 'morning' ? 'morning' : 'evening'}?`}
-                </AppText>
-              </View>
-              {alreadyCheckedIn && <Ionicons name="checkmark-circle" size={26} color={colors.success} />}
-            </View>
-
-            {checkInFailed && !alreadyCheckedIn && (
-              <AppText
-                variant="body"
-                accessibilityRole="alert"
-                style={{ color: colors.danger, marginTop: 8 * scale }}
-              >
-                That check-in didn&apos;t go through. Try again.
-              </AppText>
-            )}
-
-            {!alreadyCheckedIn && (
-              <>
-                <View style={{ flexDirection: 'row', gap: 8 * scale, marginTop: 12 * scale }}>
-                  {MOODS.map((m) => (
-                    <TouchableOpacity
-                      key={m.label}
-                      disabled={checkingIn}
-                      onPress={() => handleQuickMood(m.value)}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Feeling ${m.label.toLowerCase()}`}
-                      style={{
-                        flex: 1,
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        minHeight: 44,
-                        paddingHorizontal: 4 * scale,
-                        borderRadius: 14,
-                        backgroundColor: colors.surface,
-                        borderWidth: 1,
-                        borderColor: colors.warmBorder,
-                        opacity: checkingIn ? 0.6 : 1,
-                      }}
-                    >
-                      <View style={{ width: 24, height: 24, borderRadius: 12, backgroundColor: colors.warmSurface, alignItems: 'center', justifyContent: 'center', marginRight: 5 * scale }}>
-                        <AppText variant="body">{m.emoji}</AppText>
-                      </View>
-                      <AppText variant="body" style={{ color: colors.text, fontWeight: '500', flexShrink: 1 }}>
-                        {m.label}
-                      </AppText>
-                    </TouchableOpacity>
-                  ))}
-                </View>
-                <TouchableOpacity
-                  onPress={() => navigation.navigate('CheckIn', { type: timeOfDay })}
-                  accessibilityRole="button"
-                  accessibilityLabel="Add more check-in detail"
-                  style={{ minHeight: 44, justifyContent: 'center', marginTop: 8 * scale }}
-                >
-                  <AppText variant="body" style={{ color: colors.primary, fontWeight: '600', flexShrink: 1, textAlign: 'right' }}>
-                    Add more detail →
-                  </AppText>
-                </TouchableOpacity>
-              </>
-            )}
-          </View>
-        )}
-
-        {/* Calendar (single entry point) */}
+        {/* Calendar preview (single entry point; not a bottom-nav destination) */}
         <TouchableOpacity
           onPress={() => navigation.navigate('Calendar')}
           accessibilityRole="button"
           accessibilityLabel="Open Calendar"
-          style={{ ...card, flexDirection: 'row', alignItems: 'center' }}
+          style={{ ...card, paddingVertical: 12 * scale }}
         >
-          <IconTile name="calendar-outline" color={colors.primary} bg={colors.primarySoft} size={tileSize} />
-          <View style={{ flex: 1, minWidth: 0, marginLeft: 12 * scale }}>
-            <AppText variant="title" style={{ color: colors.text }}>Calendar</AppText>
-            <AppText variant="body" style={{ color: colors.textMuted, marginTop: 2 * scale }}>
-              Today • {new Date().toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
+          <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 10 * scale }}>
+            <IconTile name="calendar-outline" color={colors.primary} bg={colors.primarySoft} size={tileSize} />
+            <AppText variant="title" style={{ color: colors.text, flex: 1, minWidth: 0, marginLeft: 12 * scale }}>
+              Calendar
             </AppText>
+            <View style={{ flexDirection: 'row', alignItems: 'center', flexShrink: 0 }}>
+              <AppText variant="body" style={{ color: colors.primary, fontWeight: '600' }}>
+                View calendar
+              </AppText>
+              <Ionicons name="arrow-forward" size={16} color={colors.primary} style={{ marginLeft: 4 * scale }} />
+            </View>
           </View>
-          <AppText variant="body" style={{ color: colors.primary, fontWeight: '600' }}>
-            View calendar →
+          <View style={{ flexDirection: 'row' }}>
+            {stripDays.map((day) => (
+              <View key={day.key} style={{ flex: 1, alignItems: 'center' }}>
+                <AppText variant="body" style={{ color: colors.textMuted, fontSize: 11 * scale }}>{day.weekday}</AppText>
+                <View
+                  style={{
+                    width: 32 * scale,
+                    height: 32 * scale,
+                    borderRadius: 16 * scale,
+                    marginTop: 2 * scale,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    backgroundColor: day.isToday ? colors.primary : 'transparent',
+                  }}
+                >
+                  <AppText
+                    variant="body"
+                    style={{ color: day.isToday ? colors.background : colors.text, fontWeight: day.isToday ? '700' : '500' }}
+                  >
+                    {day.day}
+                  </AppText>
+                </View>
+                <View
+                  style={{
+                    width: 5 * scale,
+                    height: 5 * scale,
+                    borderRadius: 3 * scale,
+                    marginTop: 3 * scale,
+                    backgroundColor: day.hasPlans ? colors.primary : 'transparent',
+                  }}
+                />
+              </View>
+            ))}
+          </View>
+          <AppText variant="body" style={{ color: colors.textMuted, marginTop: 8 * scale }}>
+            {upcomingPlannedDays === 0
+              ? 'A clear week ahead.'
+              : `${upcomingPlannedDays} upcoming ${upcomingPlannedDays === 1 ? 'day' : 'days'} with plans.`}
           </AppText>
         </TouchableOpacity>
-
-        {/* Unscheduled */}
-        <View style={card}>
-          <AppText variant="title" style={{ color: colors.text, marginBottom: 4 * scale }}>
-            Unscheduled <AppText variant="body" style={{ color: colors.textMuted }}>(no date)</AppText>
-          </AppText>
-          {undatedTasksError && (
-            <AppText variant="body" style={{ color: colors.textMuted, paddingVertical: 8 * scale }}>
-              Couldn&apos;t load your unscheduled list. Pull down to try again.
-            </AppText>
-          )}
-          {!undatedLoaded ? (
-            <AppText variant="body" style={{ color: colors.textMuted, paddingVertical: 12 * scale }}>
-              Loading unscheduled tasks…
-            </AppText>
-          ) : undatedTasks.length === 0 && !undatedTasksError ? (
-            <AppText variant="body" style={{ color: colors.textMuted, paddingVertical: 12 * scale }}>
-              Unscheduled tasks land here. Give one a date when you&apos;re ready.
-            </AppText>
-          ) : (
-            undatedTasks.map((item) => (
-              <TaskRow
-                key={item.id}
-                task={item}
-                textVariant="body"
-                {...handlers(item)}
-                actionLabel="Schedule"
-                onAction={() => navigation.navigate('CreateTask', { taskId: item.id })}
-              />
-            ))
-          )}
-        </View>
       </ScrollView>
 
       <TaskActionsHost

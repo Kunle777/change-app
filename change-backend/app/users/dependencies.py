@@ -44,11 +44,6 @@ async def get_current_user(
     # Declare RLS identity before touching user tables: under row-level
     # security the profile row itself is only visible to its owner.
     await set_request_user(db, user_id)
-    if await identity_was_deleted(db, user_id):
-        raise HTTPException(
-            status_code=status.HTTP_410_GONE,
-            detail="This account has been deleted",
-        )
     # The entitlement rides along so policy checks below never re-query it:
     # one round trip here replaces a second users+entitlements lookup on
     # every consent-gated route.
@@ -61,6 +56,17 @@ async def get_current_user(
     )
     row = result.first()
     if row is None:
+        # The profile is missing: distinguish a deleted account (410) from
+        # one that was never provisioned (404). The tombstone check runs
+        # only on this path because the deletion transaction writes the
+        # tombstone and removes the profile atomically, so a present
+        # profile proves no tombstone exists. Common case: 2 round trips
+        # here instead of 3.
+        if await identity_was_deleted(db, user_id):
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail="This account has been deleted",
+            )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User profile not found",

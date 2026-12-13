@@ -1,132 +1,307 @@
+import asyncio
+import base64
+import json
 import os
+import threading
+import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 os.environ.setdefault(
     "DATABASE_URL",
     "postgresql+asyncpg://127.0.0.1:5432/change_app_test",
 )
 
-from fastapi.responses import JSONResponse  # noqa: E402
-from starlette.requests import Request  # noqa: E402
+import jwt  # noqa: E402
+from sqlalchemy import Integer, create_engine, event, text  # noqa: E402
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column  # noqa: E402
+from starlette.middleware import Middleware  # noqa: E402
+from starlette.middleware.base import BaseHTTPMiddleware  # noqa: E402
+from starlette.responses import StreamingResponse  # noqa: E402
+from starlette.applications import Starlette  # noqa: E402
+from starlette.routing import Route  # noqa: E402
 
-import main  # noqa: E402
-from app.db_context import RLSAwareSession  # noqa: E402
 from app.request_metrics import (  # noqa: E402
-    note_query,
-    query_count,
-    reset_query_count,
+    InstrumentedQueuePool,
+    RequestMetricsMiddleware,
+    instrument_engine,
+    record_auth_timing,
 )
 
 
-def _request(path="/health", route_path=None, headers=None):
-    scope = {
-        "type": "http",
-        "method": "GET",
-        "path": path,
-        "query_string": b"",
-        "headers": headers or [],
-        "server": ("testserver", 80),
-        "scheme": "http",
-    }
-    if route_path is not None:
-        scope["route"] = SimpleNamespace(path=route_path)
-    return Request(scope)
+class MetricsBase(DeclarativeBase):
+    pass
 
 
-async def _ok_response(request):
-    return JSONResponse({"status": "ok"})
+class Item(MetricsBase):
+    __tablename__ = "request_metrics_items"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
 
 
-class QueryCounterTests(unittest.TestCase):
-    def test_count_starts_at_zero_and_resets(self):
-        reset_query_count()
-        self.assertEqual(query_count(), 0)
-        note_query()
-        note_query()
-        self.assertEqual(query_count(), 2)
-        reset_query_count()
-        self.assertEqual(query_count(), 0)
+class RequestMetricsTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = create_engine(
+            "sqlite://",
+            poolclass=InstrumentedQueuePool,
+            pool_size=1,
+            max_overflow=0,
+            connect_args={"check_same_thread": False},
+        )
+        instrument_engine(cls.engine)
 
+        @event.listens_for(cls.engine, "connect")
+        def register_sleep_function(dbapi_connection, connection_record):
+            dbapi_connection.create_function(
+                "metrics_sleep",
+                1,
+                lambda delay: (time.sleep(delay) or 1),
+            )
 
-class SessionCounterTests(unittest.IsolatedAsyncioTestCase):
-    async def test_execute_increments_the_counter(self):
-        reset_query_count()
-        session = RLSAwareSession()
-        with patch(
-            "sqlalchemy.ext.asyncio.AsyncSession.execute",
-            new=AsyncMock(return_value=SimpleNamespace()),
-        ):
-            await session.execute("SELECT 1")
-            await session.execute("SELECT 2")
-        self.assertEqual(query_count(), 2)
+        MetricsBase.metadata.create_all(cls.engine)
 
-    async def test_refresh_increments_the_counter(self):
-        reset_query_count()
-        session = RLSAwareSession()
-        with patch(
-            "sqlalchemy.ext.asyncio.AsyncSession.refresh",
-            new=AsyncMock(return_value=None),
-        ):
-            await session.refresh(object())
-        self.assertEqual(query_count(), 1)
+    @classmethod
+    def tearDownClass(cls):
+        cls.engine.dispose()
 
-    async def test_scalar_and_scalars_increment_the_counter(self):
-        # AsyncSession convenience methods bypass execute(), so they are
-        # counted explicitly.
-        reset_query_count()
-        session = RLSAwareSession()
-        with (
-            patch(
-                "sqlalchemy.ext.asyncio.AsyncSession.scalar",
-                new=AsyncMock(return_value=None),
+    def setUp(self):
+        self.sql_requested = False
+        self.flush_started = threading.Event()
+        self.auth_token = None
+
+    async def _make_app(self):
+        async def route(request):
+            if self.auth_token is None:
+                record_auth_timing(
+                    auth_total_ms=3.75,
+                    auth_verify_ms=2.5,
+                    jwks_lookup_ms=1.25,
+                )
+            else:
+                from app.users import security
+
+                security.decode_supabase_token(self.auth_token)
+            if self.sql_requested:
+                await asyncio.to_thread(self._flush_item)
+
+            async def body():
+                yield b"first"
+                yield b"second"
+
+            return StreamingResponse(body(), media_type="text/plain")
+
+        async def pass_through(request, call_next):
+            return await call_next(request)
+
+        app = Starlette(
+            routes=[Route("/items/{item_id}", route)],
+            middleware=[Middleware(BaseHTTPMiddleware, dispatch=pass_through)],
+        )
+        return RequestMetricsMiddleware(app, router=app.router)
+
+    def _flush_item(self):
+        self.flush_started.set()
+        with Session(self.engine) as session:
+            session.add(Item())
+            session.flush()
+            session.execute(text("SELECT metrics_sleep(:delay)"), {"delay": 0.04})
+            session.commit()
+
+    async def _request(self, app, *, send_delay=0.0, request_id=None):
+        messages = []
+        request_sent = False
+
+        async def receive():
+            nonlocal request_sent
+            if not request_sent:
+                request_sent = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await asyncio.sleep(10)
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.body" and send_delay:
+                await asyncio.sleep(send_delay)
+            messages.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/items/42",
+            "raw_path": b"/items/42",
+            "query_string": b"",
+            "headers": (
+                []
+                if request_id is None
+                else [(b"x-request-id", request_id.encode("ascii"))]
             ),
-            patch(
-                "sqlalchemy.ext.asyncio.AsyncSession.scalars",
-                new=AsyncMock(return_value=[]),
-            ),
-        ):
-            await session.scalar("SELECT 1")
-            await session.scalars("SELECT 1")
-        self.assertEqual(query_count(), 2)
+            "server": ("testserver", 80),
+            "client": ("127.0.0.1", 50000),
+        }
+        await app(scope, receive, send)
+        return messages
 
-
-class TimingMiddlewareTests(unittest.IsolatedAsyncioTestCase):
-    async def test_sets_timing_and_request_id_headers(self):
-        response = await main.log_requests(_request(), _ok_response)
-
-        self.assertIn("X-Request-ID", response.headers)
-        self.assertRegex(response.headers["X-Response-Time-MS"], r"^\d+(\.\d+)?$")
-
-    async def test_accepts_a_valid_provided_request_id(self):
-        request = _request(headers=[(b"x-request-id", b"req-9")])
-
-        response = await main.log_requests(request, _ok_response)
-
-        self.assertEqual(response.headers["X-Request-ID"], "req-9")
-
-    async def test_logs_route_template_instead_of_raw_identifiers(self):
-        request = _request("/api/tasks/3fa85f64-5717-4562-b3fc-2c963f66afa6", "/api/tasks/{task_id}")
+    async def test_sqlalchemy_counts_flush_and_pool_activity_across_middleware_task(
+        self,
+    ):
+        self.sql_requested = True
+        app = await self._make_app()
 
         with self.assertLogs("change_backend", level="INFO") as captured:
-            await main.log_requests(request, _ok_response)
+            messages = await self._request(app)
 
-        line = "\n".join(captured.output)
-        self.assertIn("/api/tasks/{task_id}", line)
-        self.assertNotIn("3fa85f64", line)
-        self.assertIn("queries=0", line)
+        log = "\n".join(captured.output)
+        self.assertIn("sql_queries=2", log)
+        self.assertIn("pool_checkouts=1", log)
+        self.assertIn("pool_checkins=1", log)
+        self.assertIn("sql_ms=", log)
+        sql_ms = float(log.split("sql_ms=")[1].split()[0])
+        self.assertGreaterEqual(sql_ms, 30)
+        self.assertIn("pool_checkout_ms=", log)
+        self.assertIn("pool_connection_held_ms=", log)
+        held_ms = float(log.split("pool_connection_held_ms=")[1].split()[0])
+        self.assertGreater(held_ms, 0)
+        self.assertNotIn("metrics_sleep", log)
+        headers = dict(messages[0]["headers"])
+        self.assertIn(b"x-request-id", headers)
+        self.assertIn(b"x-response-start-time-ms", headers)
+        self.assertNotIn(b"x-response-time-ms", headers)
 
-    async def test_slow_requests_emit_a_warning(self):
-        request = _request("/health", "/health")
+    async def test_pool_checkout_measurement_includes_waiting_for_a_connection(self):
+        acquired = threading.Event()
+        release = threading.Event()
+
+        def hold_connection():
+            connection = self.engine.connect()
+            acquired.set()
+            release.wait(timeout=2)
+            connection.close()
+
+        holder = threading.Thread(target=hold_connection)
+        holder.start()
+        self.assertTrue(acquired.wait(timeout=1))
+        self.sql_requested = True
+        app = await self._make_app()
+
+        try:
+            with self.assertLogs("change_backend", level="INFO") as captured:
+                request = asyncio.create_task(self._request(app))
+                self.assertTrue(
+                    await asyncio.to_thread(self.flush_started.wait, timeout=1)
+                )
+                await asyncio.sleep(0.15)
+                release.set()
+                await request
+        finally:
+            release.set()
+            holder.join(timeout=1)
+
+        log = "\n".join(captured.output)
+        checkout_ms = float(log.split("pool_checkout_max_ms=")[1].split()[0])
+        self.assertGreaterEqual(checkout_ms, 30)
+
+    async def test_response_body_timing_includes_final_asgi_send(self):
+        app = await self._make_app()
+
+        with self.assertLogs("change_backend", level="INFO") as captured:
+            await self._request(app, send_delay=0.03)
+
+        log = "\n".join(captured.output)
+        body_ms = float(log.split("response_body_ms=")[1].split()[0])
+        self.assertGreaterEqual(body_ms, 45)
+        self.assertIn("body_complete=True", log)
+
+    async def test_valid_request_id_is_preserved(self):
+        app = await self._make_app()
+
+        messages = await self._request(app, request_id="local-request-42")
+
+        headers = dict(messages[0]["headers"])
+        self.assertEqual(headers[b"x-request-id"], b"local-request-42")
+
+    async def test_endpoint_and_auth_metrics_are_logged_without_sensitive_data(self):
+        app = await self._make_app()
+
+        with self.assertLogs("change_backend", level="INFO") as captured:
+            messages = await self._request(app)
+
+        log = "\n".join(captured.output)
+        self.assertIn("GET /items/{item_id}", log)
+        self.assertIn("auth_ms=3.75", log)
+        self.assertIn("auth_verify_ms=2.50", log)
+        self.assertIn("jwks_lookup_ms=1.25", log)
+        self.assertNotIn("/items/42", log)
+        self.assertEqual(
+            len([m for m in messages if m["type"] == "http.response.body"]),
+            3,
+        )
+
+    async def test_jwt_authentication_timing_uses_local_token_without_jwks_network(self):
+        from app.users import security
+
+        key = "metrics-test-key-for-local-test-only"
+        self.auth_token = jwt.encode(
+            {"aud": "authenticated"},
+            key,
+            algorithm="HS256",
+        )
+        app = await self._make_app()
 
         with (
-            patch.object(main, "SLOW_REQUEST_MS", -1),
-            self.assertLogs("change_backend", level="WARNING") as captured,
+            patch.object(security, "SUPABASE_JWT_SECRET", key),
+            self.assertLogs("change_backend", level="INFO") as captured,
         ):
-            await main.log_requests(request, _ok_response)
+            await self._request(app)
 
-        self.assertIn("SLOW", "\n".join(captured.output))
+        log = "\n".join(captured.output)
+        self.assertRegex(log, r"auth_ms=\d+\.\d+")
+        self.assertRegex(log, r"auth_verify_ms=\d+\.\d+")
+        self.assertIn("jwks_lookup_ms=0.00", log)
+        self.assertNotIn(key, log)
+
+    async def test_jwks_lookup_is_measured_separately_without_network(self):
+        from app.users import security
+
+        def segment(value):
+            encoded = base64.urlsafe_b64encode(json.dumps(value).encode()).decode()
+            return encoded.rstrip("=")
+
+        self.auth_token = ".".join(
+            [
+                segment({"alg": "ES256", "typ": "JWT"}),
+                segment({"aud": "authenticated"}),
+                "local-signature",
+            ]
+        )
+        app = await self._make_app()
+
+        class FakeJWKSClient:
+            def get_signing_key_from_jwt(self, token):
+                time.sleep(0.03)
+                return SimpleNamespace(key="local-unused-key")
+
+        with (
+            patch.object(security, "_jwks_client", FakeJWKSClient()),
+            patch.object(
+                security.pyjwt,
+                "decode",
+                return_value={"aud": "authenticated"},
+            ),
+            self.assertLogs("change_backend", level="INFO") as captured,
+        ):
+            await self._request(app)
+
+        log = "\n".join(captured.output)
+        jwks_ms = float(log.split("jwks_lookup_ms=")[1].split()[0])
+        auth_ms = float(log.split("auth_ms=")[1].split()[0])
+        self.assertGreaterEqual(jwks_ms, 25)
+        self.assertGreaterEqual(auth_ms, jwks_ms)
+        self.assertNotIn("local-unused-key", log)
 
 
 if __name__ == "__main__":

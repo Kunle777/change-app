@@ -69,7 +69,8 @@ class TaskDateQueryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(user.current_streak, 4)
         self.assertEqual(user.longest_streak, 8)
         db.commit.assert_awaited_once()
-        db.refresh.assert_awaited_once_with(user)
+        # The row was fully loaded above; re-reading it wastes a round trip.
+        db.refresh.assert_not_awaited()
 
 
 if __name__ == "__main__":

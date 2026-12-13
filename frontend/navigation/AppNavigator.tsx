@@ -39,6 +39,7 @@ import WinLogScreen from '../screens/WinLogScreen';
 import { Ionicons } from '@expo/vector-icons';
 import CountryConfirmScreen from '../screens/CountryConfirmScreen';
 import DeleteAccountScreen from '../screens/DeleteAccountScreen';
+import { isDesignPreview } from '../utils/designPreview';
 import { useColors } from '../theme/colors';
 
 export type RootStackParamList = {
@@ -143,6 +144,13 @@ export default function AppNavigator() {
       }
     });
     (async () => {
+      // Web-only design preview skips Supabase entirely and opens the app.
+      if (isDesignPreview()) {
+        if (!active) return;
+        setAuthState('authed');
+        navigation.reset({ index: 0, routes: [{ name: 'MainTabs' }] });
+        return;
+      }
       try {
         const { data, error } = await supabase.auth.getSession();
         let userError: unknown = null;

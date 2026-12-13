@@ -5,11 +5,23 @@ import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { UpcomingReminderTask } from './tasks';
 import { recordTaskEvent } from './taskEvents';
+import { localDateString } from '../utils/localDate';
+import {
+  DAILY_OUTSTANDING_TITLE,
+  dailyOutstandingBody,
+  decideDailyRefresh,
+} from '../utils/dailyOutstandingReminder';
 
 const STORAGE_KEY_PREFIX = 'notif_id_for_task_';
 const STORAGE_TIME_PREFIX = 'notif_time_for_task_';
 const TASK_REMINDER_TYPE = 'task_reminder';
 const TEST_NOTIFICATION_TYPE = 'notification_test';
+const DAILY_OUTSTANDING_TYPE = 'daily_outstanding';
+const DAILY_OUTSTANDING_CATEGORY = 'daily-outstanding';
+const DAILY_ID_KEY = 'daily_outstanding_id';
+const DAILY_DATE_KEY = 'daily_outstanding_date';
+const DAILY_COUNT_KEY = 'daily_outstanding_count';
+const DAILY_DELIVERED_KEY = 'daily_outstanding_delivered';
 const DEFAULT_CHANNEL_ID = 'default';
 // Android ignores behavior changes (vibration, sound, importance) on an
 // existing channel ID, so the distinct priority vibration lives on a new
@@ -526,6 +538,161 @@ export async function clearTaskReminders(): Promise<void> {
   }
 }
 
+/**
+ * One shared daily reminder for outstanding tasks (5 PM local, at most one
+ * per day, only while incomplete tasks are due today). The pure policy
+ * lives in utils/dailyOutstandingReminder; this module only reads state,
+ * schedules through the existing channel/permission gates, and persists
+ * the outcome. Never assigns times to tasks and never touches per-task
+ * reminders.
+ */
+let dailyRefresh: Promise<void> | null = null;
+
+export function refreshDailyOutstandingReminder(): Promise<void> {
+  if (isExpoGo || Platform.OS === 'web') return Promise.resolve();
+  if (dailyRefresh) return dailyRefresh;
+  dailyRefresh = refreshDailyOutstanding().finally(() => {
+    dailyRefresh = null;
+  });
+  return dailyRefresh;
+}
+
+async function refreshDailyOutstanding(): Promise<void> {
+  try {
+    // Lazy like reconcileTaskReminders: tasks.ts imports this module.
+    const { getTasksByDate } = await import('./tasks');
+    const now = new Date();
+    const today = localDateString(now);
+    let outstanding = 0;
+    try {
+      const dueToday = await getTasksByDate(today, 'incomplete');
+      outstanding = dueToday.filter(
+        (task: { status?: string }) => task.status !== 'completed' && task.status !== 'cancelled',
+      ).length;
+    } catch {
+      // Offline or logged out: leave any existing schedule exactly as is.
+      return;
+    }
+
+    const stored = await AsyncStorage.multiGet([
+      DAILY_ID_KEY,
+      DAILY_DATE_KEY,
+      DAILY_COUNT_KEY,
+      DAILY_DELIVERED_KEY,
+    ]);
+    const byKey = new Map(stored);
+    let scheduledId = byKey.get(DAILY_ID_KEY) ?? null;
+    const scheduledForDate = byKey.get(DAILY_DATE_KEY) ?? null;
+    const scheduledCountRaw = byKey.get(DAILY_COUNT_KEY);
+    const deliveredDate = byKey.get(DAILY_DELIVERED_KEY) ?? null;
+
+    const scheduled = await Notifications.getAllScheduledNotificationsAsync().catch(() => []);
+    if (!scheduledId) {
+      // Adopt a tagged reminder whose mapping was lost, same as reconcile.
+      const tagged = scheduled.find(
+        (notification) =>
+          notification.content.data?.type === DAILY_OUTSTANDING_TYPE &&
+          notification.content.data?.date === today,
+      );
+      if (tagged) scheduledId = tagged.identifier;
+    }
+    const scheduledIdPresent = scheduledId
+      ? scheduled.some((notification) => notification.identifier === scheduledId)
+      : false;
+
+    const decision = decideDailyRefresh({
+      now,
+      outstandingCount: outstanding,
+      scheduledForDate,
+      scheduledIdPresent,
+      deliveredDate,
+      scheduledCount: scheduledCountRaw ? Number(scheduledCountRaw) : null,
+    });
+
+    if (decision.action === 'none') return;
+
+    if (decision.action === 'mark-delivered') {
+      await AsyncStorage.multiSet([[DAILY_DELIVERED_KEY, today]]);
+      await AsyncStorage.multiRemove([DAILY_ID_KEY, DAILY_DATE_KEY, DAILY_COUNT_KEY]);
+      return;
+    }
+
+    if (scheduledId) {
+      await Notifications.cancelScheduledNotificationAsync(scheduledId).catch(() => {});
+    }
+    await AsyncStorage.multiRemove([DAILY_ID_KEY, DAILY_DATE_KEY, DAILY_COUNT_KEY]);
+    if (decision.action === 'cancel') return;
+
+    // Schedule: read-only gates only — a background refresh must never pop
+    // a permission prompt. The next pass retries once the user allows.
+    const gate = await schedulingGate();
+    if (!gate.ordinary) return;
+    const channel = await ensureReminderChannel(DEFAULT_CHANNEL_ID);
+    if (!channel.usable) return;
+    try {
+      await Notifications.setNotificationCategoryAsync(DAILY_OUTSTANDING_CATEGORY, [
+        {
+          identifier: 'review',
+          buttonTitle: 'Review Tasks',
+          options: { opensAppToForeground: true },
+        },
+        {
+          identifier: 'later',
+          buttonTitle: 'Later',
+          options: { opensAppToForeground: false },
+        },
+      ]);
+    } catch {
+      // Older platforms: the default tap still opens the app.
+    }
+    let notificationId: string;
+    try {
+      notificationId = await Notifications.scheduleNotificationAsync({
+        content: {
+          title: DAILY_OUTSTANDING_TITLE,
+          body: dailyOutstandingBody(outstanding),
+          sound: true,
+          categoryIdentifier: DAILY_OUTSTANDING_CATEGORY,
+          data: { type: DAILY_OUTSTANDING_TYPE, date: today, count: outstanding },
+        },
+        trigger: {
+          type: Notifications.SchedulableTriggerInputTypes.DATE,
+          date: decision.fireDate,
+          ...(Platform.OS === 'android' && { channelId: DEFAULT_CHANNEL_ID }),
+        },
+      });
+    } catch {
+      return;
+    }
+    const kept = await Notifications.getAllScheduledNotificationsAsync().catch(() => []);
+    if (!kept.some((notification) => notification.identifier === notificationId)) return;
+    await AsyncStorage.multiSet([
+      [DAILY_ID_KEY, notificationId],
+      [DAILY_DATE_KEY, today],
+      [DAILY_COUNT_KEY, String(outstanding)],
+    ]);
+  } catch (error) {
+    console.warn('Daily outstanding reminder refresh failed:', error);
+  }
+}
+
+/** Cancel the shared daily reminder and forget its state (sign-out). */
+export async function clearDailyOutstandingReminder(): Promise<void> {
+  if (isExpoGo || Platform.OS === 'web') return;
+  try {
+    const scheduled = await Notifications.getAllScheduledNotificationsAsync();
+    const tagged = scheduled
+      .filter((notification) => notification.content.data?.type === DAILY_OUTSTANDING_TYPE)
+      .map((notification) => notification.identifier);
+    const mapped = await AsyncStorage.getItem(DAILY_ID_KEY);
+    const ids = new Set([...tagged, ...(mapped ? [mapped] : [])]);
+    await Promise.allSettled([...ids].map((id) => Notifications.cancelScheduledNotificationAsync(id)));
+    await AsyncStorage.multiRemove([DAILY_ID_KEY, DAILY_DATE_KEY, DAILY_COUNT_KEY, DAILY_DELIVERED_KEY]);
+  } catch (error) {
+    console.warn('Could not clear the daily reminder after sign-out', error);
+  }
+}
+
 type SchedulingGate = {
   ordinary: boolean;
   priority: boolean;
@@ -688,6 +855,9 @@ async function reconcileTaskReminders() {
       if (timestamps.some((timestamp) => Number.isFinite(timestamp) && timestamp > horizon)) continue;
       await cancelKnownTaskNotifications(taskNotifications.map((notification) => notification.identifier));
     }
+
+    // The shared daily reminder rides the same pass; it never throws.
+    await refreshDailyOutstanding();
   } catch (error) {
     console.warn('Notification reconciliation failed:', error);
   }

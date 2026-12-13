@@ -11,6 +11,7 @@ import { useTheme } from '../contexts/ThemeContext';
 import { SettingsGroup, SettingsRow } from '../components/settings/SettingsRow';
 import { HAS_HELP } from '../config/support';
 import { friendlyAuthError } from '../utils/authErrors';
+import { isDesignPreview, setDesignPreview } from '../utils/designPreview';
 
 export default function MoreScreen({ navigation }: any) {
   const colors = useColors();
@@ -156,6 +157,17 @@ export default function MoreScreen({ navigation }: any) {
         </SettingsGroup>
 
         <SettingsGroup label="Account">
+          {isDesignPreview() ? (
+            <SettingsRow
+              icon="eye-outline"
+              title="Exit design preview"
+              subtitle="Back to the login screen"
+              onPress={() => {
+                setDesignPreview(false);
+                navigation.getParent()?.reset({ index: 0, routes: [{ name: 'Login' }] });
+              }}
+            />
+          ) : null}
           <SettingsRow icon="log-out-outline" title={loggingOut ? 'Logging out…' : 'Log out'} onPress={handleLogout} danger last />
         </SettingsGroup>
       </ScrollView>

@@ -1,12 +1,19 @@
 import os
 import re
 import logging
+import binascii
+import hashlib
+import struct
+import time
+from collections.abc import AsyncGenerator
 from google import genai
 import json
 import base64
 import io
 import wave
 import httpx
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from google.genai import types # type: ignore
 from app.ai.errors import InvalidModelResponse
 from app.ai.context_budget import (
@@ -19,16 +26,101 @@ from app.ai.context_budget import (
 
 
 _client: genai.Client | None = None
+_tts_http_client: httpx.AsyncClient | None = None
 logger = logging.getLogger(__name__)
 GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts"
 GEMINI_TTS_VOICE = "Kore"
 GEMINI_TTS_TIMEOUT_SECONDS = 35.0
+GEMINI_TTS_STREAM_TICKET_TTL_SECONDS = 60
+GEMINI_TTS_SAMPLE_RATE = 24_000
+# Unknown RIFF/data sizes let native WAV readers consume audio until HTTP EOF.
+GEMINI_TTS_WAV_STREAM_HEADER = struct.pack(
+    "<4sI4s4sIHHIIHH4sI",
+    b"RIFF",
+    0xFFFFFFFF,
+    b"WAVE",
+    b"fmt ",
+    16,
+    1,
+    1,
+    GEMINI_TTS_SAMPLE_RATE,
+    GEMINI_TTS_SAMPLE_RATE * 2,
+    2,
+    16,
+    b"data",
+    0xFFFFFFFF,
+)
 
 
 class GeminiTtsError(Exception):
     def __init__(self, message: str, status_code: int):
         super().__init__(message)
         self.status_code = status_code
+
+
+def _tts_client() -> httpx.AsyncClient:
+    global _tts_http_client
+    if _tts_http_client is None:
+        _tts_http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(
+                GEMINI_TTS_TIMEOUT_SECONDS,
+                connect=5.0,
+                write=10.0,
+                pool=5.0,
+            ),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+    return _tts_http_client
+
+
+async def close_tts_http_client() -> None:
+    global _tts_http_client
+    if _tts_http_client is not None:
+        client = _tts_http_client
+        _tts_http_client = None
+        await client.aclose()
+
+
+def create_tts_stream_ticket(text: str, language_mode: str, user_id: str) -> str:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise GeminiTtsError("Gemini TTS is not configured on the server.", 503)
+    nonce = os.urandom(12)
+    payload = json.dumps({
+        "expires_at": int(time.time()) + GEMINI_TTS_STREAM_TICKET_TTL_SECONDS,
+        "text": text,
+        "language_mode": language_mode,
+        "user_id": user_id,
+    }, separators=(",", ":")).encode()
+    key = hashlib.sha256(b"elvyn-gemini-tts-stream-v1:" + api_key.encode()).digest()
+    encrypted = AESGCM(key).encrypt(nonce, payload, b"elvyn-gemini-tts-stream-v1")
+    return base64.urlsafe_b64encode(nonce + encrypted).decode().rstrip("=")
+
+
+def read_tts_stream_ticket(ticket: str, user_id: str) -> tuple[str, str]:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise GeminiTtsError("Gemini TTS is not configured on the server.", 503)
+    try:
+        padded_ticket = ticket + "=" * (-len(ticket) % 4)
+        encrypted = base64.b64decode(padded_ticket, altchars=b"-_", validate=True)
+        nonce, ciphertext = encrypted[:12], encrypted[12:]
+        key = hashlib.sha256(b"elvyn-gemini-tts-stream-v1:" + api_key.encode()).digest()
+        payload = json.loads(
+            AESGCM(key).decrypt(nonce, ciphertext, b"elvyn-gemini-tts-stream-v1")
+        )
+        if (
+            not isinstance(payload, dict)
+            or payload.get("user_id") != user_id
+            or not isinstance(payload.get("expires_at"), int)
+            or payload["expires_at"] <= int(time.time())
+            or not isinstance(payload.get("text"), str)
+            or payload.get("language_mode") not in {"english", "pidgin", "follow-me"}
+        ):
+            raise ValueError("Invalid or expired ticket")
+    except (ValueError, TypeError, binascii.Error, InvalidTag) as error:
+        raise GeminiTtsError("Gemini TTS stream ticket is invalid or expired.", 401) from error
+    return payload["text"], payload["language_mode"]
 
 
 def _redacted_tts_error_body(response: httpx.Response, api_key: str, text: str) -> str:
@@ -104,12 +196,11 @@ async def generate_tts_audio(text: str, language_mode: str) -> dict:
     )
 
     try:
-        async with httpx.AsyncClient(timeout=GEMINI_TTS_TIMEOUT_SECONDS) as client:
-            response = await client.post(
-                "https://generativelanguage.googleapis.com/v1beta/interactions",
-                headers={"x-goog-api-key": api_key},
-                json=request_body,
-            )
+        response = await _tts_client().post(
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+            headers={"x-goog-api-key": api_key},
+            json=request_body,
+        )
     except httpx.TimeoutException as error:
         logger.warning("Gemini TTS upstream timeout model=%s", GEMINI_TTS_MODEL)
         raise GeminiTtsError("Gemini TTS timed out. Try Device Voice instead.", 504) from error
@@ -214,6 +305,191 @@ async def generate_tts_audio(text: str, language_mode: str) -> dict:
         "locale": locale,
         "duration_ms": duration_ms,
     }
+
+
+async def stream_tts_audio_pcm(
+    text: str,
+    language_mode: str,
+    request_id: str | None = None,
+) -> AsyncGenerator[bytes, None]:
+    """Yield ordered 24 kHz mono PCM chunks from a Gemini Interactions SSE stream."""
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise GeminiTtsError("Gemini TTS is not configured on the server.", 503)
+
+    style = {
+        "english": "Speak clearly and warmly in English.",
+        "pidgin": "Preserve Nigerian Pidgin phrasing when it appears in the text.",
+        "follow-me": "Match the language and dialect used in the text.",
+    }[language_mode]
+    request_body = {
+        "model": GEMINI_TTS_MODEL,
+        "stream": True,
+        "input": [{
+            "type": "user_input",
+            "content": [{
+                "type": "text",
+                "text": text,
+                "annotations": [{"type": "speech_metadata", "style": style}],
+            }],
+        }],
+        "response_format": {
+            "type": "audio",
+            "mime_type": "audio/l16",
+            "sample_rate": GEMINI_TTS_SAMPLE_RATE,
+        },
+        "generation_config": {"speech_config": [{"voice": GEMINI_TTS_VOICE}]},
+    }
+    logger.info(
+        "Gemini TTS streaming upstream request model=%s voice=%s format=audio/l16 sample_rate_hz=%s request_id=%s",
+        GEMINI_TTS_MODEL,
+        GEMINI_TTS_VOICE,
+        GEMINI_TTS_SAMPLE_RATE,
+        request_id or "unknown",
+    )
+
+    audio_chunks = 0
+    audio_bytes = 0
+    upstream_started_at = time.perf_counter()
+    first_audio_logged = False
+    pending_sample_byte = b""
+    completed = False
+    try:
+        async with _tts_client().stream(
+            "POST",
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+            headers={
+                "x-goog-api-key": api_key,
+                "Accept": "text/event-stream",
+            },
+            json=request_body,
+        ) as response:
+            if response.is_error:
+                await response.aread()
+                logger.warning(
+                    "Gemini TTS streaming upstream failure status=%s error_body_redacted=%s",
+                    response.status_code,
+                    _redacted_tts_error_body(response, api_key, text),
+                )
+                raise GeminiTtsError("Gemini TTS could not generate audio.", 502)
+
+            data_lines: list[str] = []
+            async for line in response.aiter_lines():
+                if line == "":
+                    if not data_lines:
+                        continue
+                    event_data = "\n".join(data_lines)
+                    data_lines.clear()
+                    try:
+                        event = json.loads(event_data)
+                    except (TypeError, ValueError) as error:
+                        raise GeminiTtsError(
+                            "Gemini TTS returned an invalid streaming event.", 502
+                        ) from error
+                    if not isinstance(event, dict):
+                        raise GeminiTtsError(
+                            "Gemini TTS returned an invalid streaming event.", 502
+                        )
+
+                    event_type = event.get("event_type")
+                    if event_type == "error":
+                        raise GeminiTtsError(
+                            "Gemini TTS could not complete audio generation.", 502
+                        )
+                    if event_type == "interaction.status_update" and event.get("status") in {
+                        "failed", "cancelled", "incomplete", "budget_exceeded",
+                    }:
+                        raise GeminiTtsError(
+                            "Gemini TTS could not complete audio generation.", 502
+                        )
+                    if event_type == "interaction.completed":
+                        interaction = event.get("interaction")
+                        if (
+                            isinstance(interaction, dict)
+                            and interaction.get("status") not in (None, "completed")
+                        ):
+                            raise GeminiTtsError(
+                                "Gemini TTS could not complete audio generation.", 502
+                            )
+                        completed = True
+                        continue
+                    if event_type != "step.delta":
+                        continue
+
+                    delta = event.get("delta")
+                    if not isinstance(delta, dict) or delta.get("type") != "audio":
+                        continue
+                    encoded_audio = delta.get("data")
+                    if not isinstance(encoded_audio, str) or not encoded_audio:
+                        raise GeminiTtsError(
+                            "Gemini TTS returned an empty audio chunk.", 502
+                        )
+                    if delta.get("mime_type") not in (None, "audio/l16"):
+                        raise GeminiTtsError(
+                            "Gemini TTS returned an unsupported streaming format.", 502
+                        )
+                    if delta.get("sample_rate") not in (None, GEMINI_TTS_SAMPLE_RATE):
+                        raise GeminiTtsError(
+                            "Gemini TTS returned an unsupported sample rate.", 502
+                        )
+                    if delta.get("channels") not in (None, 1):
+                        raise GeminiTtsError(
+                            "Gemini TTS returned an unsupported channel count.", 502
+                        )
+                    try:
+                        chunk = base64.b64decode(encoded_audio, validate=True)
+                    except (ValueError, binascii.Error) as error:
+                        raise GeminiTtsError(
+                            "Gemini TTS returned a malformed audio chunk.", 502
+                        ) from error
+                    if not chunk:
+                        raise GeminiTtsError(
+                            "Gemini TTS returned an empty audio chunk.", 502
+                        )
+                    chunk = pending_sample_byte + chunk
+                    pending_sample_byte = chunk[-1:] if len(chunk) % 2 else b""
+                    aligned_chunk = chunk[:-1] if pending_sample_byte else chunk
+                    if aligned_chunk:
+                        audio_chunks += 1
+                        audio_bytes += len(aligned_chunk)
+                        if not first_audio_logged:
+                            logger.info(
+                                "Gemini TTS first audio model=%s first_audio_ms=%s bytes=%s request_id=%s",
+                                GEMINI_TTS_MODEL,
+                                round((time.perf_counter() - upstream_started_at) * 1000),
+                                len(aligned_chunk),
+                                request_id or "unknown",
+                            )
+                            first_audio_logged = True
+                        yield aligned_chunk
+                    continue
+                if line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip())
+
+            if data_lines:
+                raise GeminiTtsError(
+                    "Gemini TTS stream ended with an incomplete event.", 502
+                )
+    except httpx.TimeoutException as error:
+        logger.warning("Gemini TTS streaming upstream timeout model=%s", GEMINI_TTS_MODEL)
+        raise GeminiTtsError("Gemini TTS timed out. Try Device Voice instead.", 504) from error
+    except httpx.RequestError as error:
+        logger.warning(
+            "Gemini TTS streaming upstream network error type=%s",
+            type(error).__name__,
+        )
+        raise GeminiTtsError("Gemini TTS could not reach its audio service.", 502) from error
+
+    if pending_sample_byte or not completed or audio_chunks == 0:
+        raise GeminiTtsError("Gemini TTS returned incomplete audio.", 502)
+    logger.info(
+        "Gemini TTS stream completed model=%s duration_ms=%s chunks=%s audio_bytes=%s request_id=%s",
+        GEMINI_TTS_MODEL,
+        round((time.perf_counter() - upstream_started_at) * 1000),
+        audio_chunks,
+        audio_bytes,
+        request_id or "unknown",
+    )
 
 # Bounds a hung provider call. Generations run in worker threads, so a slow
 # call never blocks the event loop; this timeout turns "hangs forever" into

@@ -366,7 +366,7 @@ class ConsentMigrationTests(unittest.TestCase):
                 down_revisions.update(re.findall(r"[\"']([0-9a-z_]+)[\"']", match.group(1)))
         down_revisions.discard("None")
         heads = revisions - down_revisions
-        self.assertEqual(heads, {"c6a9e3d1b742"})
+        self.assertEqual(heads, {"5c46d521a820"})
 
 
 if __name__ == "__main__":

@@ -62,6 +62,25 @@ class StatementScopingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("tasks.user_id", statement)
         self.assertIn("tasks.id", statement)
 
+    async def test_locked_task_lookup_preserves_owner_filter(self):
+        from sqlalchemy.dialects import postgresql
+
+        db = _session_with(_empty_result())
+        caller, task_id = uuid.uuid4(), uuid.uuid4()
+
+        await task_service.get_task_by_id(
+            db, task_id, caller, for_update=True
+        )
+
+        statement = str(
+            db.execute.call_args.args[0].compile(
+                dialect=postgresql.dialect()
+            )
+        )
+        self.assertIn("tasks.user_id", statement)
+        self.assertIn("tasks.id", statement)
+        self.assertIn("FOR UPDATE", statement)
+
     async def test_task_mutations_funnel_through_scoped_lookup(self):
         # update/delete/complete/snooze all resolve via get_task_by_id, so a
         # foreign id resolves to None before any write can happen.
@@ -131,7 +150,9 @@ class OpaqueReferenceTests(unittest.IsolatedAsyncioTestCase):
         reference = task_refs.opaque_task_reference(owner, task_id)
         # Attacker's own task list contains the same task id (worst case:
         # ids alone must never resolve without the owner digest).
+        # scalar_one_or_none=None drives the legacy scan fallback path.
         db = _session_with(SimpleNamespace(
+            scalar_one_or_none=Mock(return_value=None),
             scalars=Mock(return_value=SimpleNamespace(all=Mock(
                 return_value=[task_id])))))
 
@@ -144,6 +165,7 @@ class OpaqueReferenceTests(unittest.IsolatedAsyncioTestCase):
         owner, task_id = uuid.uuid4(), uuid.uuid4()
         reference = task_refs.opaque_task_reference(owner, task_id)
         db = _session_with(SimpleNamespace(
+            scalar_one_or_none=Mock(return_value=None),
             scalars=Mock(return_value=SimpleNamespace(all=Mock(
                 return_value=[task_id])))))
 

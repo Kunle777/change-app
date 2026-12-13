@@ -1,14 +1,16 @@
 import { useCallback, useMemo, useState } from 'react';
 import { useFocusEffect } from '@react-navigation/native';
-import { ActivityIndicator, FlatList, Text, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, Alert, FlatList, Text, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import TaskRow from '../components/tasks/TaskRow';
 import TaskActionsHost from '../components/tasks/TaskActionsHost';
 import EmptyState from '../components/ui/EmptyState';
 import TopRefreshBar from '../components/ui/TopRefreshBar';
+import ConfirmDialog from '../components/ui/ConfirmDialog';
 import { createRefreshController, useRefreshActive } from '../utils/refreshController';
-import { getOverdueTasks } from '../services/tasks';
+import { shiftTimeOfDay } from '../utils/taskDates';
+import { getOverdueTasks, rescheduleTask } from '../services/tasks';
 import { useTaskCompletion } from '../hooks/useTaskCompletion';
 import { useColors } from '../theme/colors';
 import type { Task } from '../types/task';
@@ -21,6 +23,8 @@ export default function OverdueScreen({ navigation }: any) {
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
   const [activeTask, setActiveTask] = useState<Task | null>(null);
+  const [bulkRunning, setBulkRunning] = useState(false);
+  const [confirmBulk, setConfirmBulk] = useState<'tomorrow' | 'complete' | null>(null);
 
   const refreshController = useMemo(() => createRefreshController(), []);
   const refreshing = useRefreshActive(refreshController);
@@ -48,6 +52,65 @@ export default function OverdueScreen({ navigation }: any) {
 
   const completeOptimistically = useTaskCompletion([setTasks], reload);
 
+  async function runBulk(kind: 'tomorrow' | 'complete') {
+    if (bulkRunning) return;
+    setBulkRunning(true);
+    setConfirmBulk(null);
+    try {
+      // Act on every overdue task, not just the rendered page.
+      const full = await getOverdueTasks(Math.max(count, tasks.length, 1));
+      const targets = full.tasks;
+      let failures = 0;
+      if (kind === 'tomorrow') {
+        const base = new Date();
+        const tomorrow = new Date(base.getFullYear(), base.getMonth(), base.getDate() + 1);
+        const endOfTomorrow = new Date(
+          tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), 23, 59, 59,
+        );
+        const results = await Promise.allSettled(
+          targets.map((task) =>
+            // Move the date, keep the time-of-day (timeless tasks stay
+            // timeless): the move shifts, never invents or clears, times.
+            rescheduleTask(
+              task.id,
+              endOfTomorrow,
+              shiftTimeOfDay(tomorrow, task.reminder_time) ?? undefined,
+              task.due_date_is_all_day ?? true,
+            ),
+          ),
+        );
+        failures = results.filter((result) => result.status === 'rejected').length;
+      } else {
+        const results = await Promise.allSettled(
+          targets.map((task) => completeOptimistically(task)),
+        );
+        failures = results.filter((result) => result.status === 'rejected').length;
+      }
+      if (failures > 0) {
+        Alert.alert(
+          'Some tasks stayed put',
+          `${failures} of ${targets.length} didn't update. Pull to retry.`,
+        );
+      }
+    } catch (error) {
+      console.log('Overdue bulk action failed:', error);
+      Alert.alert("Couldn't update tasks", 'Check your connection and try again.');
+    } finally {
+      setBulkRunning(false);
+      reload();
+    }
+  }
+
+  const bulkButton = {
+    flex: 1,
+    minHeight: 44,
+    borderRadius: 14,
+    alignItems: 'center' as const,
+    justifyContent: 'center' as const,
+    paddingHorizontal: 12,
+    backgroundColor: colors.primarySoft,
+  };
+
   return (
     <View style={{ flex: 1, backgroundColor: colors.background }}>
       <TopRefreshBar active={refreshing && tasks.length > 0} />
@@ -70,6 +133,29 @@ export default function OverdueScreen({ navigation }: any) {
           </View>
         </View>
       </View>
+
+      {!loading && !failed && count > 0 && (
+        <View style={{ flexDirection: 'row', paddingHorizontal: 20, paddingBottom: 8, gap: 8 }}>
+          <TouchableOpacity
+            onPress={() => setConfirmBulk('tomorrow')}
+            disabled={bulkRunning}
+            accessibilityRole="button"
+            accessibilityLabel="Move all overdue tasks to tomorrow"
+            style={{ ...bulkButton, opacity: bulkRunning ? 0.6 : 1 }}
+          >
+            <Text style={{ color: colors.primary, fontWeight: '600' }}>Move all to tomorrow</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => setConfirmBulk('complete')}
+            disabled={bulkRunning}
+            accessibilityRole="button"
+            accessibilityLabel="Complete all overdue tasks"
+            style={{ ...bulkButton, opacity: bulkRunning ? 0.6 : 1 }}
+          >
+            <Text style={{ color: colors.primary, fontWeight: '600' }}>Complete all</Text>
+          </TouchableOpacity>
+        </View>
+      )}
 
       {loading && tasks.length === 0 ? (
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
@@ -117,6 +203,25 @@ export default function OverdueScreen({ navigation }: any) {
         onChanged={reload}
         onMarkDone={completeOptimistically}
         navigation={navigation}
+      />
+
+      <ConfirmDialog
+        visible={confirmBulk !== null}
+        title={confirmBulk === 'complete' ? `Complete all ${count} overdue tasks?` : 'Move all overdue to tomorrow?'}
+        message={
+          confirmBulk === 'complete'
+            ? 'This marks every overdue task complete. Move the ones you still want instead.'
+            : `${count} ${count === 1 ? 'task moves' : 'tasks move'} to tomorrow. Times of day stay the same.`
+        }
+        confirmLabel={confirmBulk === 'complete' ? 'Complete all' : 'Move all'}
+        destructive={confirmBulk === 'complete'}
+        loading={bulkRunning}
+        onConfirm={() => {
+          if (confirmBulk) void runBulk(confirmBulk);
+        }}
+        onCancel={() => {
+          if (!bulkRunning) setConfirmBulk(null);
+        }}
       />
     </View>
   );

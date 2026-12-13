@@ -16,14 +16,18 @@ from app.tasks.schemas import TaskResponse  # noqa: E402
 
 
 class ScalarResult:
-    def __init__(self, values):
+    def __init__(self, values, *, fast_hit=None):
         self.values = values
+        self.fast_hit = fast_hit
 
     def scalars(self):
         return self
 
     def all(self):
         return self.values
+
+    def scalar_one_or_none(self):
+        return self.fast_hit
 
 
 class TaskReferenceTests(unittest.IsolatedAsyncioTestCase):
@@ -52,6 +56,78 @@ class TaskReferenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(
             await resolve_task_reference(db, uuid.uuid4(), "tk_" + "0" * 64),
         )
+
+    async def test_fast_path_resolves_with_a_single_database_round_trip(self):
+        user_id = uuid.uuid4()
+        task_id = uuid.uuid4()
+        db = SimpleNamespace(
+            execute=AsyncMock(return_value=ScalarResult([], fast_hit=task_id)),
+            rollback=AsyncMock(),
+        )
+        reference = opaque_task_reference(user_id, task_id)
+
+        self.assertEqual(await resolve_task_reference(db, user_id, reference), task_id)
+        # One execute (the digest match); the legacy scan never runs.
+        self.assertEqual(db.execute.await_count, 1)
+        statement = str(db.execute.await_args.args[0])
+        self.assertIn("digest(", statement)
+        self.assertIn("tasks.user_id", statement)
+        db.rollback.assert_not_awaited()
+
+    async def test_fast_path_miss_falls_back_to_scan(self):
+        user_id = uuid.uuid4()
+        task_id = uuid.uuid4()
+        calls = []
+
+        async def execute(statement):
+            calls.append(str(statement))
+            if "digest(" in calls[-1]:
+                return ScalarResult([], fast_hit=None)
+            return ScalarResult([task_id])
+
+        db = SimpleNamespace(execute=execute, rollback=AsyncMock())
+        reference = opaque_task_reference(user_id, task_id)
+
+        self.assertEqual(await resolve_task_reference(db, user_id, reference), task_id)
+        self.assertEqual(len(calls), 2)
+        db.rollback.assert_not_awaited()
+
+    async def test_missing_pgcrypto_falls_back_to_scan_after_rollback(self):
+        from sqlalchemy.exc import ProgrammingError
+
+        user_id = uuid.uuid4()
+        task_id = uuid.uuid4()
+        pgcode_error = ProgrammingError(
+            "SELECT", {}, SimpleNamespace(pgcode="42883"),
+        )
+
+        async def execute(statement):
+            if "digest(" in str(statement):
+                raise pgcode_error
+            return ScalarResult([task_id])
+
+        db = SimpleNamespace(execute=execute, rollback=AsyncMock())
+        reference = opaque_task_reference(user_id, task_id)
+
+        self.assertEqual(await resolve_task_reference(db, user_id, reference), task_id)
+        db.rollback.assert_awaited_once()
+
+    async def test_unexpected_database_errors_propagate(self):
+        from sqlalchemy.exc import OperationalError
+
+        user_id = uuid.uuid4()
+        task_id = uuid.uuid4()
+        db = SimpleNamespace(
+            execute=AsyncMock(side_effect=OperationalError(
+                "SELECT", {}, SimpleNamespace(pgcode="57014"),
+            )),
+            rollback=AsyncMock(),
+        )
+        reference = opaque_task_reference(user_id, task_id)
+
+        with self.assertRaises(OperationalError):
+            await resolve_task_reference(db, user_id, reference)
+        db.rollback.assert_not_awaited()
 
     def test_serialized_task_has_no_database_ids_and_redacts_ids_in_user_text(self):
         user_id = uuid.uuid4()

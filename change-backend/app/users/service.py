@@ -25,8 +25,9 @@ async def record_daily_activity(db: AsyncSession, user_id, timezone_name: str) -
     if timezone_changed:
         user.last_active_timezone = timezone_name
     if last_active != today or timezone_changed:
+        # No refresh: the row was fully loaded above, every returned field
+        # is assigned here, and no trigger rewrites users rows on UPDATE.
         await db.flush()
-        await db.refresh(user)
         await db.commit()
     return {
         "current_streak": user.current_streak,
@@ -50,8 +51,9 @@ async def get_activity_streak(db: AsyncSession, user_id) -> dict:
 async def update_fcm_token(db: AsyncSession, user: User, token: str) -> User:
     user.fcm_token = token
     db.add(user)
+    # No refresh: the caller passes a fully loaded user row, the only
+    # change is assigned here, and no trigger rewrites users rows.
     await db.flush()
-    await db.refresh(user)
     await db.commit()
     return user
 
@@ -80,7 +82,8 @@ async def set_country_code(
     user.country_code = country_code
 
     ent = await get_or_create_entitlements(db, user_id)
+    # No refresh: ent is unchanged since get_or_create returned it fully
+    # loaded, and feature_entitlements has no row-rewriting trigger.
     await db.flush()
-    await db.refresh(ent)
     await db.commit()
     return ent

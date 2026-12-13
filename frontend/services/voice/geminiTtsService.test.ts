@@ -2,6 +2,7 @@ jest.mock('expo-audio', () => ({
   createAudioPlayer: jest.fn(),
   setAudioModeAsync: jest.fn().mockResolvedValue(undefined),
 }));
+jest.mock('react-native', () => ({ Platform: { OS: 'web' } }));
 jest.mock('../api', () => ({ API_BASE_URL: 'https://api.example.test' }));
 jest.mock('../supabase', () => ({
   getAuthHeader: jest.fn().mockResolvedValue({
@@ -14,6 +15,7 @@ jest.mock('../preferences', () => ({
 }));
 
 import { createAudioPlayer } from 'expo-audio';
+import { Platform } from 'react-native';
 import { GeminiTtsService } from './geminiTtsService';
 import { TTS_SAMPLE_TEXT } from './sampleText';
 
@@ -36,12 +38,21 @@ const mockPlayer = {
 
 let mockStatusListener: StatusListener | null = null;
 
+function setPlatform(os: 'web' | 'android') {
+  Object.defineProperty(Platform, 'OS', { configurable: true, value: os });
+}
+
 describe('GeminiTtsService', () => {
   let fetchSpy: jest.SpyInstance;
 
   beforeEach(() => {
     mockStatusListener = null;
     mockPlayer.play.mockClear();
+    mockPlayer.pause.mockClear();
+    mockPlayer.play.mockImplementation(() => {
+      mockStatusListener?.({ playing: true, didJustFinish: false, error: null });
+      mockStatusListener?.({ playing: false, didJustFinish: true, error: null });
+    });
     mockPlayer.addListener.mockClear();
     mockPlayer.release.mockClear();
     (createAudioPlayer as jest.Mock).mockReset().mockReturnValue(mockPlayer);
@@ -56,9 +67,12 @@ describe('GeminiTtsService', () => {
     );
   });
 
-  afterEach(() => fetchSpy.mockRestore());
+  afterEach(() => {
+    fetchSpy.mockRestore();
+    setPlatform('web');
+  });
 
-  it('sends authenticated text to the backend and plays its WAV response', async () => {
+  it('keeps the existing authenticated JSON/WAV path on web', async () => {
     const service = new GeminiTtsService();
     const completed = new Promise<void>((resolve) => {
       service.onState((state) => {
@@ -89,6 +103,132 @@ describe('GeminiTtsService', () => {
       error: null,
     });
     expect(mockPlayer.release).toHaveBeenCalled();
+  });
+
+  it('uses an authenticated remote audio source for native streaming playback', async () => {
+    setPlatform('android');
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify({
+      stream_path: '/api/ai/tts/stream/encrypted-ticket',
+      model: 'gemini-3.8-flash-lite-tts',
+      voice: 'Kore',
+    }), { status: 200 }));
+    const service = new GeminiTtsService();
+    const completed = new Promise<void>((resolve) => {
+      service.onState((state) => {
+        if (state === 'idle') resolve();
+      });
+    });
+
+    service.speak(TTS_SAMPLE_TEXT);
+    await completed;
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://api.example.test/api/ai/tts/stream-ticket',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({ Authorization: 'Bearer test-token' }),
+        body: JSON.stringify({ text: TTS_SAMPLE_TEXT, language_mode: 'english' }),
+      }),
+    );
+    expect(createAudioPlayer).toHaveBeenCalledWith(
+      {
+        uri: 'https://api.example.test/api/ai/tts/stream/encrypted-ticket',
+        headers: expect.objectContaining({ Authorization: 'Bearer test-token' }),
+      },
+      expect.objectContaining({ updateInterval: 100 }),
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(service.getLastPlaybackMetrics()).toMatchObject({
+      provider: 'gemini',
+      modelOrVoice: 'gemini-3.8-flash-lite-tts / Kore',
+      locale: 'en (requested)',
+      error: null,
+    });
+    expect(mockPlayer.release).toHaveBeenCalled();
+  });
+
+  it('reports a native stream playback failure without replaying or falling back', async () => {
+    setPlatform('android');
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify({
+      stream_path: '/api/ai/tts/stream/encrypted-ticket',
+      model: 'gemini-3.8-flash-lite-tts',
+      voice: 'Kore',
+    }), { status: 200 }));
+    mockPlayer.play.mockImplementation(() => {
+      mockStatusListener?.({ playing: false, didJustFinish: false, error: 'stream failed' });
+    });
+    const service = new GeminiTtsService();
+    const error = new Promise<string>((resolve) => {
+      service.onError(resolve);
+    });
+
+    service.speak(TTS_SAMPLE_TEXT);
+
+    await expect(error).resolves.toContain('playback failed');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(createAudioPlayer).toHaveBeenCalledTimes(1);
+    expect(mockPlayer.release).toHaveBeenCalled();
+  });
+
+  it('releases the native stream player when playback is cancelled', async () => {
+    setPlatform('android');
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify({
+      stream_path: '/api/ai/tts/stream/encrypted-ticket',
+      model: 'gemini-3.8-flash-lite-tts',
+      voice: 'Kore',
+    }), { status: 200 }));
+    mockPlayer.play.mockImplementation(() => {
+      mockStatusListener?.({ playing: true, didJustFinish: false, error: null });
+    });
+    const service = new GeminiTtsService();
+    const started = new Promise<void>((resolve) => {
+      service.onState((state) => {
+        if (state === 'speaking') resolve();
+      });
+    });
+
+    service.speak(TTS_SAMPLE_TEXT);
+    await started;
+    await service.stop();
+
+    expect(mockPlayer.release).toHaveBeenCalled();
+    expect(service.getLastPlaybackMetrics()?.error).toBe('Playback interrupted.');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a malformed stream ticket without creating a player', async () => {
+    setPlatform('android');
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify({
+      stream_path: '/api/ai/tts/NotAStreamPath',
+      model: 'gemini-3.8-flash-lite-tts',
+      voice: 'Kore',
+    }), { status: 200 }));
+    const service = new GeminiTtsService();
+    const error = new Promise<string>((resolve) => {
+      service.onError(resolve);
+    });
+
+    service.speak(TTS_SAMPLE_TEXT);
+
+    await expect(error).resolves.toContain('invalid audio response');
+    expect(createAudioPlayer).not.toHaveBeenCalled();
+  });
+
+  it('surfaces ticket-request failures with the server detail', async () => {
+    setPlatform('android');
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify({
+      detail: 'AI processing is off.',
+    }), { status: 403 }));
+    const service = new GeminiTtsService();
+    const error = new Promise<string>((resolve) => {
+      service.onError(resolve);
+    });
+
+    service.speak(TTS_SAMPLE_TEXT);
+
+    await expect(error).resolves.toContain('AI processing is off.');
+    expect(createAudioPlayer).not.toHaveBeenCalled();
+    expect(service.getLastPlaybackMetrics()?.error).toContain('AI processing is off.');
   });
 
   it('records network errors without switching away from Gemini', async () => {

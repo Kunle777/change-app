@@ -15,7 +15,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { useFocusEffect } from '@react-navigation/native';
+import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import BrainDumpCard from '../components/braindump/BrainDumpCard';
@@ -29,6 +29,7 @@ import { createRefreshController, useRefreshActive } from '../utils/refreshContr
 import ElvynMascot from '../components/ElvynMascot';
 import VoiceCaptureButton from '../components/VoiceCaptureButton';
 import { createBrainDump, deleteBrainDump, getRecentDumps } from '../services/braindump';
+import { dumpToPrefill } from '../utils/taskPrefill';
 import { useColors } from '../theme/colors';
 import { BrainDump } from '../types/brainDump';
 
@@ -38,6 +39,7 @@ const VOICE_ERROR = "Couldn't catch that. Try speaking again.";
 
 export default function BrainDumpScreen() {
   const colors = useColors();
+  const navigation = useNavigation<any>();
   const { width, fontScale } = useWindowDimensions();
   const scale = Math.min(1.1, Math.max(0.9, width / 390));
   const gutter = Math.round(20 * scale);
@@ -152,6 +154,16 @@ export default function BrainDumpScreen() {
   const confirmDelete = (dump: BrainDump) => {
     setMenuDump(null);
     setConfirmingDelete(dump);
+  };
+
+  const convertToTask = (dump: BrainDump) => {
+    const prefill = dumpToPrefill(dump.content);
+    setMenuDump(null);
+    // Saved dumps always carry text; the guard only protects the types.
+    if (!prefill) return;
+    // Manual handoff only: the form opens for review and nothing is saved
+    // until the user explicitly saves. The dump itself is untouched.
+    navigation.navigate('CreateTask', { prefill });
   };
 
   const listHeader = (
@@ -471,6 +483,16 @@ export default function BrainDumpScreen() {
             >
               <Text maxFontSizeMultiplier={1.2} style={{ color: colors.text, fontSize: 16, lineHeight: 22 }}>
                 Edit
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel="Convert brain dump to task"
+              onPress={() => menuDump && convertToTask(menuDump)}
+              style={{ minHeight: 44, justifyContent: 'center', paddingHorizontal: 14 }}
+            >
+              <Text maxFontSizeMultiplier={1.2} style={{ color: colors.text, fontSize: 16, lineHeight: 22 }}>
+                Convert to Task
               </Text>
             </TouchableOpacity>
             <TouchableOpacity

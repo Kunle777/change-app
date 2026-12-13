@@ -12,8 +12,14 @@ os.environ.setdefault(
     "postgresql+asyncpg://test:test@127.0.0.1:5432/change_app_test",
 )
 
-from app.tasks.models import TaskEvent, TaskEventOutbox, TaskEventType  # noqa: E402
+from app.tasks.models import (  # noqa: E402
+    StatusEnum,
+    TaskEvent,
+    TaskEventOutbox,
+    TaskEventType,
+)
 from app.tasks.task_event_service import deliver_task_event_outbox, log_task_event  # noqa: E402
+from app.tasks import service as task_service  # noqa: E402
 from app.tasks.service import get_undated_tasks, record_overdue_task_events, snooze_task, get_overdue_tasks  # noqa: E402
 
 
@@ -33,15 +39,24 @@ class FakeSavepoint(AbstractAsyncContextManager):
 
 
 class FakeSession:
-    def __init__(self, flush_error=None, execute_side_effect=None, commit_error=None):
+    def __init__(
+        self,
+        flush_error=None,
+        execute_side_effect=None,
+        commit_error=None,
+        rollback_callback=None,
+    ):
         self.flush_error = flush_error
         self.commit_error = commit_error
+        self.rollback_callback = rollback_callback
+        self.rollback_calls = 0
+        self.commit_calls = 0
         self.pending_events = []
         self.committed_events = []
         self.task_completed = False
         self.execute = AsyncMock(
             side_effect=execute_side_effect,
-            return_value=Mock(scalar_one=Mock(return_value="0")),
+            return_value=Mock(scalar_one_or_none=Mock(return_value=None)),
         )
         self.deleted = []
 
@@ -55,14 +70,22 @@ class FakeSession:
         self.deleted.append(item)
 
     async def flush(self):
-        if self.flush_error:
+        if self.flush_error and self.pending_events:
             raise self.flush_error
 
     async def commit(self):
         if self.commit_error is not None:
             raise self.commit_error
+        self.commit_calls += 1
         self.committed_events.extend(self.pending_events)
         self.pending_events.clear()
+
+    async def rollback(self):
+        self.rollback_calls += 1
+        self.pending_events.clear()
+        self.task_completed = False
+        if self.rollback_callback:
+            self.rollback_callback()
 
 
 class TaskEventServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -106,30 +129,101 @@ class TaskEventServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event.event_type, "rescheduled")
         self.assertEqual(event.event_metadata["old_due"], None)
         self.assertIsNotNone(event.occurred_at)
+        session.execute.assert_not_awaited()
         await session.commit()
         self.assertEqual(session.committed_events, [event])
 
-    async def test_event_insert_failure_does_not_block_task_commit(self):
-        session = FakeSession(flush_error=RuntimeError("simulated task_events insert failure"))
+    async def test_event_insert_failure_rolls_back_the_callers_transaction(self):
+        session = FakeSession(
+            flush_error=RuntimeError("simulated task event outbox insert failure")
+        )
         session.task_completed = True
 
-        await log_task_event(
-            session,
-            user_id=uuid.uuid4(),
-            task_id=uuid.uuid4(),
-            event_type=TaskEventType.COMPLETED,
-        )
-        await session.commit()
+        with self.assertRaisesRegex(RuntimeError, "outbox insert failure"):
+            await log_task_event(
+                session,
+                user_id=uuid.uuid4(),
+                task_id=uuid.uuid4(),
+                event_type=TaskEventType.COMPLETED,
+            )
 
-        self.assertTrue(session.task_completed)
+        self.assertFalse(session.task_completed)
         self.assertEqual(session.committed_events, [])
+        self.assertEqual(session.pending_events, [])
+        self.assertEqual(session.rollback_calls, 1)
+        session.execute.assert_not_awaited()
+
+    async def test_task_completion_serializes_and_records_only_the_transition(self):
+        task = SimpleNamespace(
+            id=uuid.uuid4(),
+            status=StatusEnum.pending,
+            completed_at=None,
+        )
+        user_id = uuid.uuid4()
+        session = FakeSession()
+
+        with patch.object(
+            task_service, "get_task_by_id", new=AsyncMock(return_value=task)
+        ) as get_task, patch.object(
+            task_service, "log_task_event", new_callable=AsyncMock
+        ) as log_event:
+            first = await task_service.mark_task_completed(
+                session, task.id, user_id
+            )
+            second = await task_service.mark_task_completed(
+                session, task.id, user_id
+            )
+
+        self.assertIs(first, task)
+        self.assertIs(second, task)
+        self.assertEqual(task.status, StatusEnum.completed)
+        self.assertIsNotNone(task.completed_at)
+        self.assertEqual(log_event.await_count, 1)
+        self.assertEqual(
+            [call.kwargs["for_update"] for call in get_task.await_args_list],
+            [True, True],
+        )
+        self.assertEqual(len(session.committed_events), 0)
+        self.assertEqual(session.commit_calls, 2)
+
+    async def test_failed_completion_event_rolls_back_task_and_does_not_commit(self):
+        task = SimpleNamespace(
+            id=uuid.uuid4(),
+            status=StatusEnum.pending,
+            completed_at=None,
+        )
+        user_id = uuid.uuid4()
+
+        def rollback_task():
+            task.status = StatusEnum.pending
+            task.completed_at = None
+
+        session = FakeSession(
+            flush_error=RuntimeError("simulated outbox insert failure"),
+            rollback_callback=rollback_task,
+        )
+        with patch.object(
+            task_service, "get_task_by_id", new=AsyncMock(return_value=task)
+        ) as get_task:
+            with self.assertRaisesRegex(RuntimeError, "outbox insert failure"):
+                await task_service.mark_task_completed(
+                    session, task.id, user_id
+                )
+
+        self.assertEqual(task.status, StatusEnum.pending)
+        self.assertIsNone(task.completed_at)
+        self.assertEqual(get_task.await_args.kwargs["for_update"], True)
+        self.assertEqual(session.rollback_calls, 1)
+        self.assertEqual(session.commit_calls, 0)
 
     async def test_duplicate_event_conflict_is_swallowed_for_retry_safety(self):
         session = FakeSession(
             flush_error=IntegrityError(
                 "insert",
                 {},
-                SimpleNamespace(constraint_name="uq_task_events_overdue_deadline"),
+                SimpleNamespace(
+                    constraint_name="uq_task_event_outbox_overdue_deadline"
+                ),
             ),
         )
 
@@ -162,8 +256,7 @@ class TaskEventServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         queued_result = Mock()
         queued_result.scalars.return_value.all.return_value = [queued]
-        timeout_result = Mock(scalar_one=Mock(return_value="0"))
-        db = FakeSession(execute_side_effect=[queued_result, timeout_result, Mock(), Mock()])
+        db = FakeSession(execute_side_effect=[queued_result])
 
         delivered = await deliver_task_event_outbox(db)
 
@@ -171,6 +264,10 @@ class TaskEventServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(db.deleted, [queued])
         self.assertIsInstance(db.committed_events[0], TaskEvent)
         self.assertEqual(db.committed_events[0].id, queued.id)
+        self.assertNotIn(
+            "statement_timeout",
+            " ".join(str(call.args[0]) for call in db.execute.await_args_list),
+        )
 
     async def test_failed_outbox_delivery_keeps_entry_for_retry(self):
         queued = TaskEventOutbox(
@@ -182,10 +279,9 @@ class TaskEventServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         queued_result = Mock()
         queued_result.scalars.return_value.all.return_value = [queued]
-        timeout_result = Mock(scalar_one=Mock(return_value="0"))
         db = FakeSession(
             flush_error=RuntimeError("simulated task_events insert failure"),
-            execute_side_effect=[queued_result, timeout_result, Mock()],
+            execute_side_effect=[queued_result],
         )
 
         delivered = await deliver_task_event_outbox(db)
@@ -208,9 +304,8 @@ class TaskEventServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         queued_result = Mock()
         queued_result.scalars.return_value.all.return_value = [queued]
-        timeout_result = Mock(scalar_one=Mock(return_value="0"))
         db = FakeSession(
-            execute_side_effect=[queued_result, timeout_result, Mock(), Mock()],
+            execute_side_effect=[queued_result],
             commit_error=RuntimeError("commit failed"),
         )
 

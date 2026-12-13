@@ -1,6 +1,9 @@
 import asyncio
 import uuid
+import time
+from collections.abc import AsyncGenerator
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -14,6 +17,7 @@ from app.ai.schemas import (
     ConversationSummary,
     GeminiTtsRequest,
     GeminiTtsResponse,
+    GeminiTtsStreamTicket,
     PendingActionSummary,
 )
 from app.ai import service
@@ -33,6 +37,47 @@ router = APIRouter(
     tags=["AI"],
 )
 logger = logging.getLogger(__name__)
+
+
+async def _wait_for_first_tts_chunk(
+    request: Request,
+    audio_stream: AsyncGenerator[bytes, None],
+) -> bytes | None:
+    first_chunk = asyncio.create_task(audio_stream.__anext__())
+    try:
+        while not first_chunk.done():
+            if await request.is_disconnected():
+                first_chunk.cancel()
+                await asyncio.gather(first_chunk, return_exceptions=True)
+                await audio_stream.aclose()
+                return None
+            await asyncio.wait({first_chunk}, timeout=0.1)
+        return first_chunk.result()
+    except BaseException:
+        first_chunk.cancel()
+        await asyncio.gather(first_chunk, return_exceptions=True)
+        await audio_stream.aclose()
+        raise
+
+
+async def _wav_stream_body(
+    first_chunk: bytes,
+    audio_stream: AsyncGenerator[bytes, None],
+    request_id: str,
+) -> AsyncGenerator[bytes, None]:
+    try:
+        yield gemini.GEMINI_TTS_WAV_STREAM_HEADER + first_chunk
+        async for chunk in audio_stream:
+            yield chunk
+    except gemini.GeminiTtsError as error:
+        logger.warning(
+            "Gemini TTS stream failed after audio status=%s request_id=%s",
+            error.status_code,
+            request_id,
+        )
+        raise
+    finally:
+        await audio_stream.aclose()
 
 
 @router.post("/tts", response_model=GeminiTtsResponse)
@@ -72,6 +117,102 @@ async def generate_tts_route(
         request.state.request_id,
     )
     return audio
+
+
+@router.post("/tts/stream-ticket", response_model=GeminiTtsStreamTicket)
+@limiter.limit("10/minute")
+async def create_tts_stream_ticket_route(
+    payload: GeminiTtsRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    access = await ai_processing_allowed(db, current_user.id, user=current_user)
+    if not access.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="AI processing is off. Turn it on in Security & Privacy to use Gemini TTS.",
+        )
+    try:
+        ticket = gemini.create_tts_stream_ticket(
+            payload.text,
+            payload.language_mode,
+            str(current_user.id),
+        )
+    except gemini.GeminiTtsError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+    return {
+        "stream_path": f"/api/ai/tts/stream/{ticket}",
+        "model": gemini.GEMINI_TTS_MODEL,
+        "voice": gemini.GEMINI_TTS_VOICE,
+    }
+
+
+@router.get("/tts/stream/{ticket}")
+@limiter.limit("10/minute")
+async def stream_tts_route(
+    ticket: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        text, language_mode = gemini.read_tts_stream_ticket(
+            ticket,
+            str(current_user.id),
+        )
+    except gemini.GeminiTtsError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+
+    access = await lock_ai_processing_access(db, current_user.id)
+    if not access.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="AI processing is off. Turn it on in Security & Privacy to use Gemini TTS.",
+        )
+
+    audio_stream = gemini.stream_tts_audio_pcm(
+        text,
+        language_mode,
+        request_id=request.state.request_id,
+    )
+    stream_started_at = time.perf_counter()
+    try:
+        first_chunk = await _wait_for_first_tts_chunk(request, audio_stream)
+    except gemini.GeminiTtsError as error:
+        logger.warning(
+            "Gemini TTS stream failed before audio status=%s request_id=%s",
+            error.status_code,
+            request.state.request_id,
+        )
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+    except StopAsyncIteration as error:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Gemini TTS returned no audio.",
+        ) from error
+
+    if first_chunk is None:
+        return Response(status_code=204)
+    logger.info(
+        "Gemini TTS stream ready first_audio_ms=%s request_id=%s",
+        round((time.perf_counter() - stream_started_at) * 1000),
+        request.state.request_id,
+    )
+    return StreamingResponse(
+        _wav_stream_body(
+            first_chunk,
+            audio_stream,
+            request.state.request_id,
+        ),
+        media_type="audio/wav",
+        headers={
+            "Cache-Control": "no-store, no-transform",
+            "Content-Disposition": "inline; filename=speech.wav",
+            "X-Accel-Buffering": "no",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.post("/chat", response_model=ChatResponse)

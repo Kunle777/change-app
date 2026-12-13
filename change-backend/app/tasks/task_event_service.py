@@ -5,7 +5,7 @@ from typing import Any
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 
 from app.tasks.models import TaskEvent, TaskEventOutbox, TaskEventType
 
@@ -37,20 +37,20 @@ async def log_task_event(
     task_id: uuid.UUID | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> None:
-    """Enqueue a durable event inside a savepoint owned by the caller.
+    """Enqueue a durable event in the caller's transaction.
 
-    The outbox row is committed with the caller's task changes. If enqueueing
-    fails, only the savepoint rolls back and the task action can still commit.
-    A Celery worker later copies the durable outbox row to task_events.
+    The outbox row is committed with the caller's task changes. Known
+    idempotency conflicts are safe because the matching event is already
+    durable; other failures roll back the caller's transaction and propagate.
     """
     occurred_at = datetime.now(timezone.utc)
+    event_insert_started = False
     try:
+        # begin_nested() also flushes pending state before establishing the
+        # savepoint. Do that explicitly so only the event insert is protected
+        # by the savepoint and duplicate handling cannot mask another flush.
+        await db.flush()
         async with db.begin_nested():
-            previous_timeout = (await db.execute(text("SHOW statement_timeout"))).scalar_one()
-            await db.execute(
-                text("SELECT set_config('statement_timeout', :timeout, true)"),
-                {"timeout": "500ms"},
-            )
             db.add(
                 TaskEventOutbox(
                     user_id=user_id,
@@ -60,35 +60,33 @@ async def log_task_event(
                     event_metadata=metadata or {},
                 )
             )
+            event_insert_started = True
             await db.flush()
-            await db.execute(
-                text("SELECT set_config('statement_timeout', :timeout, true)"),
-                {"timeout": previous_timeout},
-            )
     except IntegrityError as error:
         constraint = getattr(error.orig, "constraint_name", None)
-        if constraint in {
-            "uq_task_events_overdue_deadline",
-            "uq_task_events_reminder_open_notification",
-            "uq_task_events_reminder_scheduled_notification",
+        if event_insert_started and constraint in {
             "uq_task_event_outbox_overdue_deadline",
             "uq_task_event_outbox_reminder_open_notification",
             "uq_task_event_outbox_reminder_scheduled_notification",
         }:
             logger.debug("Duplicate task event %s for task %s", event_type.value, task_id)
         else:
+            await db.rollback()
             logger.exception(
                 "Task event insert failed its integrity constraint for user %s (task %s)",
                 user_id,
                 task_id,
             )
+            raise
     except Exception:
+        await db.rollback()
         logger.exception(
-            "Failed to log task event %s for user %s (task %s); task action can still commit",
+            "Failed to log task event %s for user %s (task %s); transaction rolled back",
             event_type.value,
             user_id,
             task_id,
         )
+        raise
 
 
 async def deliver_task_event_outbox(db: AsyncSession, limit: int = 100) -> int:
@@ -111,11 +109,6 @@ async def deliver_task_event_outbox(db: AsyncSession, limit: int = 100) -> int:
     for outbox in outbox_rows:
         try:
             async with db.begin_nested():
-                previous_timeout = (await db.execute(text("SHOW statement_timeout"))).scalar_one()
-                await db.execute(
-                    text("SELECT set_config('statement_timeout', :timeout, true)"),
-                    {"timeout": "500ms"},
-                )
                 db.add(
                     TaskEvent(
                         id=outbox.id,
@@ -129,10 +122,6 @@ async def deliver_task_event_outbox(db: AsyncSession, limit: int = 100) -> int:
                 await db.flush()
                 await db.delete(outbox)
                 await db.flush()
-                await db.execute(
-                    text("SELECT set_config('statement_timeout', :timeout, true)"),
-                    {"timeout": previous_timeout},
-                )
             delivered += 1
         except IntegrityError as error:
             constraint = getattr(error.orig, "constraint_name", None)

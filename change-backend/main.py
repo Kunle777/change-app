@@ -1,8 +1,5 @@
 import logging
 import os
-import re
-import time
-import uuid
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,7 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.request_metrics import SLOW_REQUEST_MS, query_count, reset_query_count
+from app.request_metrics import RequestMetricsMiddleware
 from app.users.dependencies import get_current_user
 from app.users.models import User
 from app.braindump.routers import router as braindump_router
@@ -23,6 +20,7 @@ from app.tasks.routers import router as tasks_router
 from app.users.routers import router as users_router
 from app.users.security import limiter
 from app.ai.routers import router as ai_router
+from app.ai.gemini import close_tts_http_client
 from app.wins.routers import router as wins_router
 from app.memory.routers import router as memory_router
 from app.ai.errors import AIRequestError
@@ -47,7 +45,15 @@ def _docs_kwargs() -> dict:
     return {}
 
 
-app = FastAPI(**_docs_kwargs())
+class RequestMetricsFastAPI(FastAPI):
+    def build_middleware_stack(self):
+        return RequestMetricsMiddleware(
+            super().build_middleware_stack(), router=self.router
+        )
+
+
+app = RequestMetricsFastAPI(**_docs_kwargs())
+app.router.add_event_handler("shutdown", close_tts_http_client)
 
 # Native mobile clients are unaffected by CORS. Browser callers are limited to
 # local Expo web development plus any production web origins supplied via
@@ -79,46 +85,6 @@ app.include_router(checkins_router)
 app.include_router(ai_router)
 app.include_router(wins_router)
 app.include_router(memory_router)
-
-@app.middleware("http")
-async def log_requests(request: Request, call_next):
-    provided_id = request.headers.get("x-request-id", "")
-    request_id = (
-        provided_id
-        if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", provided_id)
-        else str(uuid.uuid4())
-    )
-    request.state.request_id = request_id
-    reset_query_count()
-    start_time = time.perf_counter()
-    response = await call_next(request)
-    response.headers["X-Request-ID"] = request_id
-    duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-    response.headers["X-Response-Time-MS"] = str(duration_ms)
-    # Route template, not the raw path: identifiers stay out of the logs.
-    route = request.scope.get("route")
-    logged_path = getattr(route, "path", None) or request.url.path
-    queries = query_count()
-    logger.info(
-        "%s %s -> %s in %.2fms queries=%d",
-        request.method,
-        logged_path,
-        response.status_code,
-        duration_ms,
-        queries,
-    )
-    if duration_ms > SLOW_REQUEST_MS:
-        logger.warning(
-            "SLOW %s %s -> %s in %.2fms queries=%d request_id=%s",
-            request.method,
-            logged_path,
-            response.status_code,
-            duration_ms,
-            queries,
-            request_id,
-        )
-    return response
-
 
 app.state.limiter = limiter
 

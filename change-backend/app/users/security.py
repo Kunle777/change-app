@@ -1,4 +1,5 @@
 import os
+import time
 
 import jwt as pyjwt
 from jwt import PyJWKClient
@@ -7,6 +8,7 @@ from slowapi.util import get_remote_address
 from passlib.context import CryptContext
 
 from app.db_config import load_database_environment
+from app.request_metrics import record_auth_timing
 
 load_database_environment()
 
@@ -34,26 +36,45 @@ _jwks_client = PyJWKClient(JWKS_URL)
 
 
 def decode_supabase_token(token: str) -> dict:
-    header = pyjwt.get_unverified_header(token)
-    token_algorithm = header.get("alg")
+    started_at = time.perf_counter()
+    auth_verify_ms = 0.0
+    jwks_lookup_ms = 0.0
+    try:
+        header = pyjwt.get_unverified_header(token)
+        token_algorithm = header.get("alg")
 
-    if token_algorithm not in {"ES256", "HS256"}:
-        raise ValueError(f"Unsupported Supabase token algorithm: {token_algorithm}")
+        if token_algorithm not in {"ES256", "HS256"}:
+            raise ValueError(f"Unsupported Supabase token algorithm: {token_algorithm}")
 
-    if token_algorithm == "HS256":
-        if not SUPABASE_JWT_SECRET:
-            raise RuntimeError("SUPABASE_JWT_SECRET is required for HS256 token verification")
-        key = SUPABASE_JWT_SECRET
-    else:
-        key = _jwks_client.get_signing_key_from_jwt(token).key
+        if token_algorithm == "HS256":
+            if not SUPABASE_JWT_SECRET:
+                raise RuntimeError(
+                    "SUPABASE_JWT_SECRET is required for HS256 token verification"
+                )
+            key = SUPABASE_JWT_SECRET
+        else:
+            jwks_started_at = time.perf_counter()
+            try:
+                key = _jwks_client.get_signing_key_from_jwt(token).key
+            finally:
+                jwks_lookup_ms = (time.perf_counter() - jwks_started_at) * 1000
 
-    payload = pyjwt.decode(
-        token,
-        key,
-        algorithms=[token_algorithm],
-        audience="authenticated",
-    )
-    return payload
+        verify_started_at = time.perf_counter()
+        try:
+            return pyjwt.decode(
+                token,
+                key,
+                algorithms=[token_algorithm],
+                audience="authenticated",
+            )
+        finally:
+            auth_verify_ms = (time.perf_counter() - verify_started_at) * 1000
+    finally:
+        record_auth_timing(
+            auth_total_ms=(time.perf_counter() - started_at) * 1000,
+            auth_verify_ms=auth_verify_ms,
+            jwks_lookup_ms=jwks_lookup_ms,
+        )
 
 def hash_secret(raw: str) -> str:
     return pwd_context.hash(raw)  # same pwd_context already used for... actually wait, Supabase owns passwords now

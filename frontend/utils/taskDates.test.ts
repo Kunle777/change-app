@@ -1,4 +1,4 @@
-import { isTaskOverdue } from './taskDates';
+import { isTaskOverdue, shiftTimeOfDay } from './taskDates';
 
 function localIso(year: number, month: number, day: number, hour: number, minute: number): string {
   return new Date(year, month, day, hour, minute).toISOString();
@@ -39,5 +39,27 @@ describe('isTaskOverdue', () => {
   it('honours the legacy numeric status codes', () => {
     expect(isTaskOverdue(yesterday, '1')).toBe(true);
     expect(isTaskOverdue(yesterday, '2')).toBe(true);
+  });
+});
+
+describe('shiftTimeOfDay', () => {
+  const target = new Date(2026, 11, 14);
+
+  it('moves the local time-of-day onto the target date', () => {
+    const shifted = shiftTimeOfDay(target, new Date(2026, 11, 10, 9, 30, 15).toISOString());
+
+    expect(shifted).not.toBeNull();
+    expect(shifted?.getFullYear()).toBe(2026);
+    expect(shifted?.getMonth()).toBe(11);
+    expect(shifted?.getDate()).toBe(14);
+    expect(shifted?.getHours()).toBe(9);
+    expect(shifted?.getMinutes()).toBe(30);
+    expect(shifted?.getSeconds()).toBe(15);
+  });
+
+  it('returns null for missing or unreadable reminders', () => {
+    expect(shiftTimeOfDay(target, null)).toBeNull();
+    expect(shiftTimeOfDay(target, undefined)).toBeNull();
+    expect(shiftTimeOfDay(target, 'not-a-date')).toBeNull();
   });
 });

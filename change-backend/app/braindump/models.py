@@ -9,7 +9,9 @@ class BrainDump(Base):
     __tablename__ = "brain_dumps"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True
+    )
     content: Mapped[str] = mapped_column(nullable=False)
     source: Mapped[str] = mapped_column(String(16), nullable=False, server_default="text")
     is_converted: Mapped[bool] = mapped_column(server_default="false", default=False, nullable=False)

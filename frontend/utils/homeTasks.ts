@@ -40,6 +40,30 @@ export function sortByPriorityThenTime(tasks: Task[]): Task[] {
 }
 
 /**
+ * Whether the task has an assigned time. A reminder moment always counts;
+ * a due date counts only when it is explicitly not all-day (the app saves
+ * picked dates as end-of-day, so a bare due date is a day, not a time).
+ */
+export function hasAssignedTime(task: Task): boolean {
+  if (task.reminder_time) return true;
+  return Boolean(task.due_date) && task.due_date_is_all_day === false;
+}
+
+/** Display split only — scheduled (has a time) versus unscheduled. */
+export function splitScheduledUnscheduled(tasks: Task[]): {
+  scheduled: Task[];
+  unscheduled: Task[];
+} {
+  const scheduled: Task[] = [];
+  const unscheduled: Task[] = [];
+  for (const task of tasks) {
+    if (hasAssignedTime(task)) scheduled.push(task);
+    else unscheduled.push(task);
+  }
+  return { scheduled, unscheduled };
+}
+
+/**
  * Drop tasks already shown in another section. The day and overdue queries
  * are disjoint by construction, but they resolve the day boundary from
  * different timezone sources, so a task near midnight can land in both.

@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sess
 from app.db_context import RLSAwareSession
 from app.db_base import Base
 from app.db_config import get_database_url, get_migration_url
+from app.request_metrics import InstrumentedAsyncAdaptedQueuePool, instrument_engine
 
 
 DATABASE_URL = get_database_url()
@@ -36,6 +37,7 @@ DB_POOL_RECYCLE = _pool_setting("DB_POOL_RECYCLE", 300, minimum=1)
 
 engine = create_async_engine(
     DATABASE_URL,
+    poolclass=InstrumentedAsyncAdaptedQueuePool,
     pool_size=DB_POOL_SIZE,
     max_overflow=DB_MAX_OVERFLOW,
     pool_timeout=DB_POOL_TIMEOUT,
@@ -47,6 +49,7 @@ engine = create_async_engine(
     echo=False,
     connect_args=ENGINE_CONNECT_ARGS,
 )
+instrument_engine(engine)
 
 AsyncSessionLocal = async_sessionmaker(
     engine,

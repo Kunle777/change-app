@@ -23,6 +23,12 @@ class GeminiTtsResponse(BaseModel):
     duration_ms: int
 
 
+class GeminiTtsStreamTicket(BaseModel):
+    stream_path: str
+    model: str
+    voice: str
+
+
 class SuggestedAction(BaseModel):
     type: str  # "open_task" | "navigate" | "suggest_breakdown"
     label: str

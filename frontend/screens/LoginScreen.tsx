@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Alert, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { Alert, Platform, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { supabase } from '../services/supabase';
@@ -12,6 +12,8 @@ import AuthInput from '../components/auth/AuthInput';
 import AuthDivider from '../components/auth/AuthDivider';
 import { PrimaryButton, SecondaryButton } from '../components/auth/Buttons';
 import { friendlyAuthError, isValidEmail } from '../utils/authErrors';
+import { setDesignPreview } from '../utils/designPreview';
+import { installPreviewTransport } from '../services/previewTransport';
 
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Login'>;
@@ -149,6 +151,24 @@ export default function LoginScreen({ navigation }: Props) {
           <Text style={{ color: colors.primary, fontWeight: '700' }}>Sign up</Text>
         </TouchableOpacity>
       </View>
+
+      {Platform.OS === 'web' ? (
+        <TouchableOpacity
+          onPress={() => {
+            setDesignPreview(true);
+            installPreviewTransport();
+            navigation.replace('MainTabs');
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Preview the design without logging in"
+          hitSlop={8}
+          style={{ marginTop: 20, alignSelf: 'center' }}
+        >
+          <Text style={{ color: colors.textMuted, fontSize: 13 }}>
+            Just looking? <Text style={{ color: colors.primary, fontWeight: '700' }}>Preview the design</Text>
+          </Text>
+        </TouchableOpacity>
+      ) : null}
     </AuthScreen>
   );
 }

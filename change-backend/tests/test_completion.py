@@ -337,22 +337,26 @@ class CompleteExecutionTests(unittest.IsolatedAsyncioTestCase):
 class GenericTaskUpdateTests(unittest.IsolatedAsyncioTestCase):
     async def test_generic_completion_sets_timestamp_and_records_event(self):
         task = _task()
+        user_id = _user().id
         db = FakeSession()
         with patch.object(
             task_service, "get_task_by_id", new=AsyncMock(return_value=task)
-        ), patch.object(
+        ) as get_task, patch.object(
             task_service, "log_task_event", new=AsyncMock()
         ) as log_event:
             result = await task_service.update_task(
                 db,
                 task.id,
                 TaskUpdate(status=StatusEnum.completed),
-                _user().id,
+                user_id,
             )
 
         self.assertIs(result, task)
         self.assertEqual(task.status, StatusEnum.completed)
         self.assertIsNotNone(task.completed_at)
+        get_task.assert_awaited_once_with(
+            db, task.id, user_id, for_update=True
+        )
         log_event.assert_awaited_once()
         db.commit.assert_awaited_once()
 

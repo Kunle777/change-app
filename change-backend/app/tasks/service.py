@@ -73,8 +73,9 @@ async def edit_task_series(
         occurrence.description = edit.description
         occurrence.priority = edit.priority
 
+    # No refresh: every response field was loaded by get_task_by_id or
+    # assigned above, and no trigger rewrites tasks rows on UPDATE.
     await db.flush()
-    await db.refresh(task)
     await db.commit()
     return task
 
@@ -236,7 +237,8 @@ async def get_task_by_id(
         query = query.with_for_update().execution_options(populate_existing=True)
     result = await db.execute(query)
     return result.scalar_one_or_none()
-    
+
+
 async def update_task(
     db: AsyncSession,
     task_id: uuid.UUID,
@@ -245,14 +247,19 @@ async def update_task(
     *,
     commit: bool = True,
 ):
-    db_task = await get_task_by_id(db, task_id, user_id)
+    update_data = task_data.model_dump(exclude_unset=True)
+    db_task = await get_task_by_id(
+        db,
+        task_id,
+        user_id,
+        for_update="status" in update_data,
+    )
     if not db_task:
         return None
     
     old_due_date = db_task.due_date
     old_reminder_time = db_task.reminder_time
     old_status = db_task.status
-    update_data = task_data.model_dump(exclude_unset=True)
     if "due_date" in update_data and "due_date_is_all_day" not in update_data:
         update_data["due_date_is_all_day"] = None
     for var, value in update_data.items():
@@ -308,8 +315,9 @@ async def update_task(
             },
         )
     if commit:
+        # No refresh: every response field was loaded by get_task_by_id or
+        # assigned above, and no trigger rewrites tasks rows on UPDATE.
         await db.flush()
-        await db.refresh(db_task)
         await db.commit()
     else:
         await db.flush()
@@ -405,8 +413,9 @@ async def snooze_task(
         event_type=TaskEventType.NOT_NOW,
         metadata={"reminder_time": db_task.reminder_time.isoformat()},
     )
+    # No refresh: every response field was loaded by get_task_by_id or
+    # assigned above, and no trigger rewrites tasks rows on UPDATE.
     await db.flush()
-    await db.refresh(db_task)
     await db.commit()
     return db_task
 
@@ -534,7 +543,7 @@ async def get_completed_recurring_tasks(db: AsyncSession):
 async def mark_task_completed(
     db: AsyncSession, task_id: uuid.UUID, user_id: uuid.UUID, *, commit: bool = True
 ):
-    task = await get_task_by_id(db, task_id, user_id)
+    task = await get_task_by_id(db, task_id, user_id, for_update=True)
     if not task:
         return None
     was_completed = task.status == StatusEnum.completed
@@ -591,8 +600,9 @@ async def reschedule_task(
                 "new_due": task.due_date.isoformat() if task.due_date else None,
             },
         )
+    # No refresh: every response field was loaded by get_task_by_id or
+    # assigned above, and no trigger rewrites tasks rows on UPDATE.
     await db.flush()
-    await db.refresh(task)
     await db.commit()
     return task
 
@@ -617,8 +627,9 @@ async def cancel_task(
             event_type=TaskEventType.CANCELLED,
         )
     if commit:
+        # No refresh: every response field was loaded by get_task_by_id or
+        # assigned above, and no trigger rewrites tasks rows on UPDATE.
         await db.flush()
-        await db.refresh(task)
         await db.commit()
     else:
         await db.flush()

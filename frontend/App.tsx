@@ -6,7 +6,7 @@ import { useState, useRef, useEffect } from 'react';
 import { ThemeProvider, useTheme } from './contexts/ThemeContext';
 import { useColors } from './theme/colors';
 import { supabase } from './services/supabase';
-import { clearTaskReminders, reconcileNotifications } from './services/notifications';
+import { clearDailyOutstandingReminder, clearTaskReminders, reconcileNotifications } from './services/notifications';
 import { reconcileCalendarEvents } from './services/calendarSync';
 import * as Notifications from 'expo-notifications';
 import { recordTaskEvent } from './services/taskEvents';
@@ -15,9 +15,14 @@ import { ensureProfile, resetProfileSync } from './services/users';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { StatusBar } from 'expo-status-bar';
 import { installSecureRandom } from './utils/secureRandom';
+import { installPreviewTransport } from './services/previewTransport';
 
 // Verified randomness for PKCE before anything can initiate auth.
 installSecureRandom();
+
+// Web-only design preview: route backend calls to local fixtures when the
+// preview flag is set. No-op everywhere else.
+installPreviewTransport();
 
 
 function DeepLinkHandler() {
@@ -33,6 +38,22 @@ function DeepLinkHandler() {
     }, 0);
     return () => clearTimeout(timer);
   }, [link]);
+
+  return null;
+}
+
+function DailyReminderTapHandler() {
+  const navigation = useNavigation<any>();
+
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    const subscription = Notifications.addNotificationResponseReceivedListener((response) => {
+      if (response.notification.request.content.data?.type !== 'daily_outstanding') return;
+      if (response.actionIdentifier === 'later') return;
+      navigation.navigate('MainTabs', { screen: 'Home' });
+    });
+    return () => subscription.remove();
+  }, [navigation]);
 
   return null;
 }
@@ -95,7 +116,10 @@ function AppContent() {
         setTimeout(() => void reconcileIfAuthenticated(), 0);
       } else if (event === 'SIGNED_OUT') {
         resetProfileSync();
-        if (Platform.OS !== 'web') setTimeout(() => void clearTaskReminders(), 0);
+        if (Platform.OS !== 'web') {
+          setTimeout(() => void clearTaskReminders(), 0);
+          setTimeout(() => void clearDailyOutstandingReminder(), 0);
+        }
       }
     });
 
@@ -131,6 +155,7 @@ function AppContent() {
     <NavigationContainer theme={themedNavigation}>
       <AppNavigator />
       <DeepLinkHandler />
+      <DailyReminderTapHandler />
     </NavigationContainer>
   );
 }

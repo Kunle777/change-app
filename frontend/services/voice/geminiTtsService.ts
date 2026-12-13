@@ -1,4 +1,5 @@
 import { createAudioPlayer, setAudioModeAsync } from 'expo-audio';
+import { Platform } from 'react-native';
 
 import { API_BASE_URL } from '../api';
 import { getAuthHeader } from '../supabase';
@@ -22,7 +23,7 @@ import {
 import { diagnosticErrorName, voiceDiagnostic } from './voiceDiagnostics';
 
 const REQUEST_TIMEOUT_MS = 40000;
-const PLAYBACK_START_TIMEOUT_MS = 10000;
+const PLAYBACK_START_TIMEOUT_MS = 40000;
 const MAX_TTS_CHUNK_LENGTH = 3500;
 
 type GeminiAudioResponse = {
@@ -33,6 +34,12 @@ type GeminiAudioResponse = {
   duration_ms: number;
 };
 
+type GeminiAudioStreamTicket = {
+  stream_path: string;
+  model: string;
+  voice: string;
+};
+
 function isGeminiAudioResponse(value: unknown): value is GeminiAudioResponse {
   if (typeof value !== 'object' || value === null) return false;
   const response = value as Record<string, unknown>;
@@ -41,6 +48,15 @@ function isGeminiAudioResponse(value: unknown): value is GeminiAudioResponse {
     && typeof response.voice === 'string'
     && typeof response.locale === 'string'
     && typeof response.duration_ms === 'number';
+}
+
+function isGeminiAudioStreamTicket(value: unknown): value is GeminiAudioStreamTicket {
+  if (typeof value !== 'object' || value === null) return false;
+  const response = value as Record<string, unknown>;
+  return typeof response.stream_path === 'string'
+    && response.stream_path.startsWith('/api/ai/tts/stream/')
+    && typeof response.model === 'string'
+    && typeof response.voice === 'string';
 }
 
 export class GeminiTtsService implements TextToSpeechService {
@@ -120,14 +136,22 @@ export class GeminiTtsService implements TextToSpeechService {
 
       let response: Response;
       let responseBody: unknown;
+      let authHeaders: Awaited<ReturnType<typeof getAuthHeader>>;
+      const useStreamingAudio = Platform.OS !== 'web';
       try {
-        const headers = await getAuthHeader();
-        response = await fetch(`${API_BASE_URL}/api/ai/tts`, {
-          method: 'POST',
-          headers,
-          signal: controller.signal,
-          body: JSON.stringify({ text, language_mode: mode }),
-        });
+        authHeaders = await getAuthHeader();
+        if (sequence !== this.sequence) return;
+        response = await fetch(
+          `${API_BASE_URL}${useStreamingAudio
+            ? '/api/ai/tts/stream-ticket'
+            : '/api/ai/tts'}`,
+          {
+            method: 'POST',
+            headers: authHeaders,
+            signal: controller.signal,
+            body: JSON.stringify({ text, language_mode: mode }),
+          },
+        );
         const responseText = await response.text();
         try {
           responseBody = JSON.parse(responseText);
@@ -186,22 +210,46 @@ export class GeminiTtsService implements TextToSpeechService {
         );
       }
 
-      if (!isGeminiAudioResponse(responseBody)) {
+      if (useStreamingAudio
+        ? !isGeminiAudioStreamTicket(responseBody)
+        : !isGeminiAudioResponse(responseBody)) {
         voiceDiagnostic('tts.gemini.response.invalid');
-        throw new Error('Gemini TTS returned an invalid audio response. Try Device Voice instead.');
+        throw new Error('Gemini TTS returned an invalid audio response.');
       }
 
-      totalDurationMs += responseBody.duration_ms;
-      modelOrVoice = `${responseBody.model} / ${responseBody.voice}`;
-      locale = responseBody.locale;
-      voiceDiagnostic('tts.gemini.audio.received', {
-        model: responseBody.model,
-        voice: responseBody.voice,
-        locale,
-        format: 'wav',
-        durationMs: responseBody.duration_ms,
-        base64Length: responseBody.audio_base64.length,
-      });
+      let audioSource: string | { uri: string; headers: Record<string, string> };
+      let expectedDurationMs: number;
+      if (useStreamingAudio) {
+        const ticket = responseBody as GeminiAudioStreamTicket;
+        audioSource = {
+          uri: `${API_BASE_URL}${ticket.stream_path}`,
+          headers: authHeaders,
+        };
+        modelOrVoice = `${ticket.model} / ${ticket.voice}`;
+        locale = mode === 'english'
+          ? 'en (requested)'
+          : mode === 'pidgin' ? 'pcm-NG (requested)' : 'model-selected';
+        expectedDurationMs = Number.POSITIVE_INFINITY;
+        voiceDiagnostic('tts.gemini.stream.ticket_received', {
+          model: ticket.model,
+          voice: ticket.voice,
+        });
+      } else {
+        const audio = responseBody as GeminiAudioResponse;
+        totalDurationMs += audio.duration_ms;
+        modelOrVoice = `${audio.model} / ${audio.voice}`;
+        locale = audio.locale;
+        expectedDurationMs = audio.duration_ms;
+        audioSource = `data:audio/wav;base64,${audio.audio_base64}`;
+        voiceDiagnostic('tts.gemini.audio.received', {
+          model: audio.model,
+          voice: audio.voice,
+          locale,
+          format: 'wav',
+          durationMs: audio.duration_ms,
+          base64Length: audio.audio_base64.length,
+        });
+      }
       this.metrics = {
         provider: 'gemini',
         modelOrVoice,
@@ -216,7 +264,7 @@ export class GeminiTtsService implements TextToSpeechService {
         interruptionMode: 'doNotMix',
       });
       if (sequence !== this.sequence) return;
-      await this.playAudio(responseBody.audio_base64, sequence, totalDurationMs);
+      await this.playAudio(audioSource, sequence, expectedDurationMs);
     }
 
     if (sequence === this.sequence) {
@@ -226,12 +274,12 @@ export class GeminiTtsService implements TextToSpeechService {
   }
 
   private playAudio(
-    audioBase64: string,
+    audioSource: string | { uri: string; headers: Record<string, string> },
     sequence: number,
     expectedDurationMs: number,
   ): Promise<void> {
     return new Promise((resolve, reject) => {
-      const player = createAudioPlayer(`data:audio/wav;base64,${audioBase64}`, {
+      const player = createAudioPlayer(audioSource, {
         updateInterval: 100,
       });
       voiceDiagnostic('tts.gemini.player.created');

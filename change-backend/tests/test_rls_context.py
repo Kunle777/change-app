@@ -54,11 +54,28 @@ EXPECTED_TABLES = {
 
 
 class RecordingDB:
-    def __init__(self):
+    def __init__(self, *, user_row=None, tombstone_present=False):
         self.statements = []
+        self.user_row = user_row
+        self.tombstone_present = tombstone_present
 
     async def execute(self, statement, params=None):
-        self.statements.append((str(statement), params or {}))
+        sql = str(statement)
+        self.statements.append((sql, params or {}))
+        if "FROM deleted_user_identities" in sql:
+            hit = USER if self.tombstone_present else None
+            return SimpleNamespace(
+                scalar_one_or_none=lambda: hit,
+                first=lambda: (hit,) if hit else None,
+                rowcount=0,
+            )
+        if "FROM users" in sql:
+            row = self.user_row
+            return SimpleNamespace(
+                scalar_one_or_none=lambda: row[0] if row else None,
+                first=lambda: row,
+                rowcount=0,
+            )
         return SimpleNamespace(
             scalar_one_or_none=lambda: None,
             first=lambda: None,
@@ -193,12 +210,45 @@ class RLSContextWiringTests(unittest.IsolatedAsyncioTestCase):
                     SimpleNamespace(credentials="token"), db
                 )
         self.assertEqual(raised.exception.status_code, 404)
-        self.assertGreaterEqual(len(db.statements), 3)
+        self.assertEqual(len(db.statements), 3)
         first_sql, first_params = db.statements[0]
         self.assertIn("set_config('app.current_user_id'", first_sql)
         self.assertEqual(first_params.get("user_id"), str(USER))
-        self.assertIn("FROM deleted_user_identities", db.statements[1][0])
-        self.assertIn("FROM users", db.statements[2][0])
+        self.assertIn("FROM users", db.statements[1][0])
+        self.assertIn("FROM deleted_user_identities", db.statements[2][0])
+
+    async def test_auth_skips_tombstone_lookup_when_profile_exists(self):
+        user = SimpleNamespace(id=USER, ai_processing_enabled=True)
+        db = RecordingDB(user_row=(user, True))
+        with patch.object(
+            user_dependencies, "decode_supabase_token",
+            return_value={"sub": str(USER), "email": "u@example.test"},
+        ):
+            current = await user_dependencies.get_current_user(
+                SimpleNamespace(credentials="token"), db
+            )
+        self.assertIs(current, user)
+        self.assertEqual(current.feature_ai_enabled, True)
+        # Identity stamp + profile fetch only: no tombstone round trip.
+        self.assertEqual(len(db.statements), 2)
+        self.assertNotIn(
+            "deleted_user_identities",
+            " ".join(sql for sql, _ in db.statements),
+        )
+
+    async def test_auth_returns_gone_for_tombstoned_user(self):
+        from fastapi import HTTPException
+
+        db = RecordingDB(tombstone_present=True)
+        with patch.object(
+            user_dependencies, "decode_supabase_token",
+            return_value={"sub": str(USER)},
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                await user_dependencies.get_current_user(
+                    SimpleNamespace(credentials="token"), db
+                )
+        self.assertEqual(raised.exception.status_code, 410)
 
     async def test_deletion_route_sets_identity_before_service(self):
         seen = []

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Animated, View, Text, TouchableOpacity } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import type { ReactNode } from 'react';
@@ -47,15 +47,23 @@ export default function TaskRow({ task, onPress, onToggleComplete, onMore, textV
   };
   const isDone = task.status === 'completed';
   const isOverdue = isTaskOverdue(task.due_date, task.status);
-  const scale = useRef(new Animated.Value(1)).current;
+  // Stable animation instances via lazy initializers: created once, never
+  // re-created on re-render, and never read from a ref during render.
+  const [scale] = useState(() => new Animated.Value(1));
+  const [checkOpacity] = useState(() => new Animated.Value(isDone ? 1 : 0));
   const wasDone = useRef(isDone);
   useEffect(() => {
     if (isDone && !wasDone.current) {
+      // Gentle pop-and-fade: satisfying without being celebratory.
       scale.setValue(0.6);
-      Animated.spring(scale, { toValue: 1, friction: 4, tension: 160, useNativeDriver: true }).start();
+      checkOpacity.setValue(0);
+      Animated.parallel([
+        Animated.spring(scale, { toValue: 1, friction: 5, tension: 120, useNativeDriver: true }),
+        Animated.timing(checkOpacity, { toValue: 1, duration: 180, useNativeDriver: true }),
+      ]).start();
     }
     wasDone.current = isDone;
-  }, [isDone, scale]);
+  }, [isDone, scale, checkOpacity]);
 
   return (
     <TouchableOpacity
@@ -82,15 +90,15 @@ export default function TaskRow({ task, onPress, onToggleComplete, onMore, textV
           height: textVariant ? 44 : 26,
           borderRadius: textVariant ? 22 : 13,
           borderWidth: 2,
-          borderColor: isDone ? colors.success : colors.border,
-          backgroundColor: isDone ? colors.success : 'transparent',
+          borderColor: isDone ? colors.primary : colors.checkboxBorder,
+          backgroundColor: isDone ? colors.primary : 'transparent',
           alignItems: 'center',
           justifyContent: 'center',
           marginRight: textVariant ? 4 : 12,
         }}
       >
         {isDone && (
-          <Animated.View style={{ transform: [{ scale }] }}>
+          <Animated.View style={{ transform: [{ scale }], opacity: checkOpacity }}>
             <Ionicons name="checkmark" size={15} color="#fff" />
           </Animated.View>
         )}
@@ -212,12 +220,7 @@ export default function TaskRow({ task, onPress, onToggleComplete, onMore, textV
             : { padding: 6 }
         }
       >
-        <TaskRowText
-          variant={textVariant ? 'title' : undefined}
-          style={[textVariant ? null : { fontSize: 18 }, { color: colors.textMuted, lineHeight: 24 }]}
-        >
-          ⋮
-        </TaskRowText>
+        <Ionicons name="ellipsis-vertical" size={textVariant ? 20 : 18} color={colors.textMuted} />
       </TouchableOpacity>
     </TouchableOpacity>
   );

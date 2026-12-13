@@ -418,6 +418,9 @@ export default function CreateTaskScreen({ route, navigation }: any) {
       {showTimePicker && (
         <DateTimePicker value={reminderTime ?? new Date()} mode="time" onChange={onTimeChange} />
       )}
+      <Text style={{ fontSize: 12, color: colors.textMuted, marginBottom: 16 }}>
+        Tasks without a scheduled time will appear under Unscheduled Tasks. You can still receive reminders for them.
+      </Text>
 
       {/* Priority Reminder Toggle */}
       <View

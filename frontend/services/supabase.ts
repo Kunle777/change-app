@@ -1,6 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
+import { isDesignPreview } from '../utils/designPreview';
 
 const ExpoSecureStoreAdapter = {
   getItem: (key: string) => SecureStore.getItemAsync(key),
@@ -71,6 +72,11 @@ let refreshPromise: ReturnType<typeof supabase.auth.refreshSession> | null = nul
 export async function getAuthHeader(
   forceRefresh = false,
 ): Promise<{ Authorization: string; 'Content-Type': string }> {
+  // Design preview serves every API call from local fixtures, so no real
+  // session exists or is needed. Web-only by construction.
+  if (isDesignPreview()) {
+    return { Authorization: 'Bearer design-preview', 'Content-Type': 'application/json' };
+  }
   const { data, error } = await supabase.auth.getSession();
   let session = data.session;
 

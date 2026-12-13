@@ -330,8 +330,14 @@ async def convert_to_task(
                 event_type=TaskEventType.CREATED,
                 metadata={"source": "brain_dump", "brain_dump_id": str(dump.id)},
             )
-        for task in created_tasks:
-            await db.refresh(task)
+        if created_tasks:
+            # One round trip refreshes every created row (server defaults
+            # such as created_at) instead of one SELECT per task.
+            await db.execute(
+                select(Task)
+                .where(Task.id.in_([task.id for task in created_tasks]))
+                .execution_options(populate_existing=True)
+            )
         await db.commit()
     except Exception:
         await db.rollback()

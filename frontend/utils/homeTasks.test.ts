@@ -1,5 +1,11 @@
 import type { Task } from '../types/task';
-import { excludeById, sortByPriorityThenTime, splitTodayTasks } from './homeTasks';
+import {
+  excludeById,
+  hasAssignedTime,
+  sortByPriorityThenTime,
+  splitScheduledUnscheduled,
+  splitTodayTasks,
+} from './homeTasks';
 
 const taskFixture = (overrides: Partial<Task> = {}): Task => ({
   id: 'task-1',
@@ -86,6 +92,49 @@ describe('sortByPriorityThenTime', () => {
     const tasks = [taskFixture({ id: 'a' }), taskFixture({ id: 'b' }), taskFixture({ id: 'c' })];
 
     expect(sortByPriorityThenTime(tasks).map((task) => task.id)).toEqual(['a', 'b', 'c']);
+  });
+});
+
+describe('hasAssignedTime', () => {
+  it('treats a reminder moment as an assigned time', () => {
+    expect(
+      hasAssignedTime(taskFixture({ reminder_time: '2026-12-13T09:00:00+00:00' })),
+    ).toBe(true);
+  });
+
+  it('treats an explicitly timed due date as an assigned time', () => {
+    expect(
+      hasAssignedTime(
+        taskFixture({ due_date: '2026-12-13T09:00:00+00:00', due_date_is_all_day: false }),
+      ),
+    ).toBe(true);
+  });
+
+  it('treats an all-day due date as unscheduled', () => {
+    expect(
+      hasAssignedTime(
+        taskFixture({ due_date: '2026-12-13T23:59:59+00:00', due_date_is_all_day: true }),
+      ),
+    ).toBe(false);
+  });
+
+  it('treats dateless tasks as unscheduled', () => {
+    expect(hasAssignedTime(taskFixture({}))).toBe(false);
+  });
+});
+
+describe('splitScheduledUnscheduled', () => {
+  it('splits by assigned time, keeping order', () => {
+    const tasks = [
+      taskFixture({ id: 'timeless', due_date: '2026-12-13T23:59:59+00:00', due_date_is_all_day: true }),
+      taskFixture({ id: 'timed', reminder_time: '2026-12-13T09:00:00+00:00' }),
+      taskFixture({ id: 'dateless' }),
+    ];
+
+    const { scheduled, unscheduled } = splitScheduledUnscheduled(tasks);
+
+    expect(scheduled.map((task) => task.id)).toEqual(['timed']);
+    expect(unscheduled.map((task) => task.id)).toEqual(['timeless', 'dateless']);
   });
 });
 
