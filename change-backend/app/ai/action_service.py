@@ -351,7 +351,12 @@ async def confirm_pending_action(
 
 
 async def reject_pending_action(
-    db: AsyncSession, user: User, pending_id: uuid.UUID, *, commit: bool = True
+    db: AsyncSession,
+    user: User,
+    pending_id: uuid.UUID,
+    *,
+    commit: bool = True,
+    outcome_extra: dict | None = None,
 ) -> dict:
     result = await db.execute(
         select(PendingAction)
@@ -374,7 +379,10 @@ async def reject_pending_action(
         return {"status": "expired", "reason": "This action expired; ask again."}
 
     pending.status = PendingActionStatus.REJECTED.value
-    pending.outcome = {"status": PendingActionStatus.REJECTED.value}
+    pending.outcome = {
+        "status": PendingActionStatus.REJECTED.value,
+        **(outcome_extra or {}),
+    }
     if commit:
         await db.commit()
     return {"status": "rejected"}

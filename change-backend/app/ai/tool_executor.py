@@ -109,8 +109,10 @@ def _parse_reminder_time(
 REMINDER_DEFAULT_ADVANCE = timedelta(minutes=30)
 
 _REMINDER_DECLINE_CUE = re.compile(
-    r"\b(no reminder|don't remind|do not remind|without (a )?reminder|"
-    r"no notification|don't notify|do not notify|don't need (a )?reminder)\b",
+    r"\b(no reminders?|don't remind|do not remind|without (a )?reminders?|"
+    r"no notifications?|don't notify|do not notify|"
+    r"(don't|do not|dont) (want|need) (a )?reminders?|"
+    r"turn off reminders?|disable reminders?|no need for (a )?reminders?)\b",
     re.I,
 )
 _REMINDER_REQUEST_CUE = re.compile(
@@ -134,7 +136,7 @@ def _apply_reminder_default(
     """
     if due_utc is None or due_all_day:
         return model_reminder_utc, None
-    text = message or ""
+    text = (message or "").replace("\u2019", "'")
     if _REMINDER_DECLINE_CUE.search(text):
         return None, "declined"
     if model_reminder_utc is not None:
@@ -209,38 +211,98 @@ async def _resolve_task(
     return matches[0], None
 
 
+_AMPM_MENTION = re.compile(
+    r"\b(?:at|by)?\s*(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b", re.I
+)
+_H24_MENTION = re.compile(
+    r"\b(?:at|by)\s+([01]?\d|2[0-3]):([0-5]\d)\b(?!\s*[ap]\.?m\.?\b)", re.I
+)
+# Midnight/midday only count in a time context ("at midnight", "midnight on
+# Dec 15") so task names like "midnight oil" never become phantom times.
+_MIDNIGHT_MENTION = re.compile(
+    r"\b(?:at|by|around|before|after|until|till|for)\s+midnight\b"
+    r"|\bmidnight\s+on\b",
+    re.I,
+)
+_MIDDAY_MENTION = re.compile(
+    r"\b(?:at|by|around|before|after|until|till|for)\s+(midday|noon)\b"
+    r"|\b(midday|noon)\s+on\b",
+    re.I,
+)
+_REMIND_CLAUSE = re.compile(
+    r"\bremind\w*|notif\w*|alert\w*|heads?-?up\b", re.I
+)
+
+
+def _clock_mentions(message: str) -> list[tuple[int, int, bool]]:
+    """Every clock mention as (hour, minute, in_reminder_clause).
+
+    A mention belongs to the reminder when its clause (split on sentence
+    breaks) talks about reminding, so "bed at midnight. Remind me at 11:30
+    PM" attributes midnight to the deadline and 11:30 PM to the reminder.
+    """
+    mentions: list[tuple[int, int, bool]] = []
+    for clause in re.split(r"[.!?;\n]+|\bbut\b", message or ""):
+        in_remind = bool(_REMIND_CLAUSE.search(clause))
+        for found in _AMPM_MENTION.finditer(clause):
+            hour = int(found.group(1))
+            minute = int(found.group(2) or 0)
+            meridiem = found.group(3).lower().replace(".", "")
+            if not 1 <= hour <= 12 or minute > 59:
+                raise ValueError("The requested time is invalid")
+            mentions.append(
+                ((hour % 12) + (12 if meridiem == "pm" else 0), minute, in_remind)
+            )
+        for found in _H24_MENTION.finditer(clause):
+            mentions.append(
+                (int(found.group(1)), int(found.group(2)), in_remind)
+            )
+        for _ in _MIDNIGHT_MENTION.finditer(clause):
+            mentions.append((0, 0, in_remind))
+        for _ in _MIDDAY_MENTION.finditer(clause):
+            mentions.append((12, 0, in_remind))
+    return mentions
+
+
 def _validate_requested_clock(raw: object, user: User, message: str | None) -> None:
     if not message:
         return
-    requested = re.search(
-        r"\b(?:at|by)?\s*(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b",
-        message,
-        re.I,
-    )
-    if requested:
-        hour = int(requested.group(1))
-        minute = int(requested.group(2) or 0)
-        meridiem = requested.group(3).lower().replace(".", "")
-        if not 1 <= hour <= 12 or minute > 59:
-            raise ValueError("The requested time is invalid")
-        expected_hour = (hour % 12) + (12 if meridiem == "pm" else 0)
-    else:
-        requested = re.search(
-            r"\b(?:at|by)\s+([01]?\d|2[0-3]):([0-5]\d)\b", message, re.I
-        )
-        if not requested:
-            if isinstance(raw, str) and len(raw.strip()) > 10:
-                raise ValueError(
-                    "No specific time was requested; use a date-only deadline instead"
-                )
-            return
-        expected_hour, minute = int(requested.group(1)), int(requested.group(2))
-
+    mentions = _clock_mentions(message)
+    if not mentions:
+        if isinstance(raw, str) and len(raw.strip()) > 10:
+            raise ValueError(
+                "No specific time was requested; use a date-only deadline instead"
+            )
+        return
+    # The deadline matches a non-reminder mention when one exists; a message
+    # whose only time sits in a reminder clause ("remind me at 2pm") still
+    # anchors the deadline to it, as before.
+    pool = [(h, mi) for h, mi, in_remind in mentions if not in_remind]
+    if not pool:
+        pool = [(h, mi) for h, mi, _ in mentions]
     parsed = _parse_due_date(raw, user)
-    if parsed is None or parsed.astimezone(_user_timezone(user)).hour != expected_hour:
+    local = parsed.astimezone(_user_timezone(user)) if parsed is not None else None
+    if local is None or (local.hour, local.minute) not in pool:
         raise ValueError("The proposed date-time does not preserve the time you requested")
-    if parsed.astimezone(_user_timezone(user)).minute != minute:
-        raise ValueError("The proposed date-time does not preserve the time you requested")
+
+
+def _validate_reminder_matches_request(
+    reminder: datetime | None, user: User, message: str | None
+) -> None:
+    """A model-supplied reminder must match a reminder-clause time, if any.
+
+    Messages without a reminder time ("remind me 30 minutes before", or no
+    reminder wording at all) skip this check; the default machinery handles
+    those. Staged contracts replay with no message and are honored verbatim.
+    """
+    if reminder is None or not message:
+        return
+    targets = [(h, mi) for h, mi, in_remind in _clock_mentions(message) if in_remind]
+    if not targets:
+        return
+    local = reminder.astimezone(_user_timezone(user))
+    if (local.hour, local.minute) not in targets:
+        raise ValueError("The proposed reminder does not match the time you requested")
 
 
 _DATE_CUE = re.compile(
@@ -254,7 +316,10 @@ _DATE_CUE = re.compile(
 )
 _CLOCK_CUE = re.compile(
     r"\b(?:at|by)\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?\b|"
-    r"\b\d{1,2}(?::\d{2})\s*(?:a\.?m\.?|p\.?m\.?)\b",
+    r"\b\d{1,2}(?::\d{2})\s*(?:a\.?m\.?|p\.?m\.?)\b|"
+    r"\b(?:at|by|around|before|after|until|till|for)\s+midnight\b|\bmidnight\s+on\b|"
+    r"\b(?:at|by|around|before|after|until|till|for)\s+(?:midday|noon)\b|"
+    r"\b(?:midday|noon)\s+on\b",
     re.I,
 )
 
@@ -405,6 +470,9 @@ async def validate_confirmation_tool(
             if is_pending:
                 reminder, reminder_note = model_reminder, None
             else:
+                _validate_reminder_matches_request(
+                    model_reminder, user, request_message
+                )
                 due_for_default = parsed_due_date if parsed_due_date is not None else bound
                 reminder, reminder_note = _apply_reminder_default(
                     due_for_default, False, model_reminder, request_message, now
@@ -560,6 +628,9 @@ async def validate_confirmation_tool(
             # Replaying a staged contract: honor it verbatim, never invent.
             reminder, reminder_note = model_reminder, None
         else:
+            _validate_reminder_matches_request(
+                model_reminder, user, request_message
+            )
             reminder, reminder_note = _apply_reminder_default(
                 due_date,
                 normalized.get("due_date_is_all_day", False),
@@ -609,6 +680,7 @@ async def execute_tool(
         model_reminder = _parse_reminder_time(
             arguments.get("reminder_time"), user, due_date
         )
+        _validate_reminder_matches_request(model_reminder, user, request_message)
         stored_all_day = arguments.get("due_date_is_all_day")
         if from_pending:
             reminder, reminder_note = model_reminder, None

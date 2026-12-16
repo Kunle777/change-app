@@ -25,6 +25,7 @@ from app.ai.schemas import ChatResponse, ConversationDetail, ConversationSummary
 
 from app.ai.models import AIInteraction, Conversation, PendingAction, PendingActionStatus
 from app.ai import action_service, tool_executor
+from app.ai.intent_router import is_action_request
 from app.ai.errors import AIRequestError, classify_ai_failure
 from app.ai.safe_text import redact_internal_identifiers
 from app.memory.sources import CONVERSATION_SOURCE, is_indexable_user_message
@@ -41,7 +42,9 @@ _INTERNAL_RESPONSE_MARKER = re.compile(
     re.I,
 )
 def _normalize_confirmation_text(message: str) -> str:
-    text = (message or "").casefold()
+    # Apostrophes are dropped ("don't" -> "dont") so contractions match the
+    # phrase sets below; other punctuation becomes a separator as before.
+    text = (message or "").casefold().replace("\u2019", "").replace("'", "")
     text = re.sub(r"[^\w\s]", " ", text)
     return " ".join(text.split())
 
@@ -59,6 +62,7 @@ _NEGATIVE_PHRASES = frozenset({
     "no", "nope", "nah", "reject", "rejected", "cancel", "cancel that",
     "never mind", "nevermind", "dont", "do not", "dont do it",
     "do not do it", "no thanks", "no thank you", "not now", "please dont",
+    "not anymore", "leave it",
 })
 _AMBIGUOUS_CONFIRMATION = re.compile(r"^(yes|yeah|yep|sure|ok|okay|no|nope)\b", re.I)
 _IDENTIFIER_REQUEST = re.compile(
@@ -98,6 +102,42 @@ _PROPOSAL_RITUAL_CLAIM = re.compile(
     r"confirm or reject (it |this )?(below|using)|tap (confirm|the buttons)|"
     r"use (the|its) buttons",
     re.I,
+)
+# Fabricated tool-availability excuses ("my capabilities change", "task tools
+# are unavailable"). Tool access is per-turn by design and never something the
+# model should narrate; the I-anchored verbs keep user-side statements such as
+# "You don't have any tasks due" passing through.
+_TOOL_AVAILABILITY_CLAIM = re.compile(
+    r"\bi\s+(don't|do not|cant|can't|cannot|won't|will not)\s+"
+    r"(have|do|perform|use|access|create|make|add|schedule)\b"
+    r".{0,40}\b(tasks?\b|task creation|tools?\b|capabilit\w*\b)"
+    r"|\b(i'm|im|i am|i)\s+(unable to|not able to|no longer able to)\b"
+    r".{0,40}\b(tasks?|tool|creat\w*|capabilit\w*)\b"
+    r"|\bcapabilit\w*\s+(change|changes|changed|changing|vary|varies|differ|differs|come and go)\b"
+    r"|\btask\b.{0,10}\btools?\b.{0,20}\b(unavailable|not available|missing|gone|disabled)\b"
+    r"|\btools?\b.{0,20}\b(unavailable|not available)\b.{0,20}\b(task|this turn|right now)\b",
+    re.I,
+)
+# A promise to act without a tool call ("I will create a task", "Let me add
+# that"). The bare-pronoun branch covers create/add/schedule only, so benign
+# coaching ("I can make it easier", "I'll help you break it down") passes.
+_PROSE_ACTION_OFFER = re.compile(
+    r"\b(i('ll| will| can|'m going to| am going to)|let me)\b.{0,30}"
+    r"\b(create|add|make|schedule|set up|update|change|move|reschedule|"
+    r"cancel|delete|remove|complete|finish|mark)\b.{0,40}"
+    r"\b(task|reminder|deadline|todo|to-do)\b"
+    r"|\b(i('ll| will| can)|let me)\b.{0,20}"
+    r"\b(create|add|schedule)\b.{0,20}\b(it|that|this)\b",
+    re.I,
+)
+_NO_TOOL_FALLBACK = (
+    "I don't have anything waiting for confirmation right now. Tell me what "
+    "you'd like to add or change \u2014 for example: 'Remind me to call mum "
+    "tomorrow at 9am.'"
+)
+_PENDING_OPEN_FALLBACK = (
+    "I haven't changed anything yet. The proposal above is still waiting \u2014 "
+    "reply Yes to confirm it, No to cancel, or describe the correction."
 )
 # A function call leaked as text. Never legitimate user-facing content: the
 # structured function call is the only channel, so anything shaped like a
@@ -222,7 +262,12 @@ def sanitize_assistant_response(text: str | None) -> str:
 
 
 def _safe_model_response(
-    text: str | None, *, action_requested: bool, tool_called: bool = True
+    text: str | None,
+    *,
+    action_requested: bool,
+    tool_called: bool = True,
+    tools_offered: bool = True,
+    pending_open: bool = False,
 ) -> str:
     value = sanitize_assistant_response(text)
     if (
@@ -230,7 +275,13 @@ def _safe_model_response(
         or (action_requested and _EXECUTION_PROGRESS_CLAIM.search(value))
         or (not tool_called and _PROPOSAL_RITUAL_CLAIM.search(value))
         or _contains_tool_shaped_content(value)
+        or _TOOL_AVAILABILITY_CLAIM.search(value)
+        or (not tool_called and _PROSE_ACTION_OFFER.search(value))
     ):
+        if pending_open:
+            return _PENDING_OPEN_FALLBACK
+        if not tools_offered:
+            return _NO_TOOL_FALLBACK
         if action_requested:
             return "I haven't changed anything yet. What date, time, or other details should I use?"
         return "I can help with that. Tell me what you would like to do next."
@@ -310,6 +361,146 @@ def _confirmation_choice(message: str) -> bool | None:
     if text in _NEGATIVE_PHRASES:
         return False
     return None
+
+
+# --- Pending-reply classification -------------------------------------------
+# While a proposal awaits confirmation, the reply is resolved here, before
+# Gemini is involved, so no confirmation wording can strand the proposal in
+# a no-tool model turn. Kinds:
+#   confirm   - execute the pending action.
+#   reject    - reject the pending action.
+#   clarify   - answer deterministically with the proposal intact (no model call).
+#   correct   - re-propose through the normal tool path; the old proposal is
+#               superseded only when the new one is actually staged.
+#   new_action/unrelated - fall through to normal handling; never execute here.
+_CONFIRM_CORES = (
+    "yes please do it", "yes please do", "yes go ahead", "please go ahead",
+    "please proceed", "please do it", "please do",
+    "i confirm", "i approve", "lets do it", "let us do it",
+    "looks good", "sounds good", "sounds right", "that works",
+    "create it", "make it", "add it",
+    "do it", "go ahead", "proceed",
+    "yes", "yeah", "yep", "yea", "sure", "confirm", "confirmed",
+    "confirming", "approve", "approved", "ok", "okay",
+)
+_REJECT_CORES = (
+    "dont do it", "do not do it", "please dont", "please stop",
+    "no thanks", "no thank you", "never mind", "nevermind",
+    "not anymore", "not now", "leave it", "do not", "dont",
+    "no", "nope", "nah", "reject", "rejected", "cancel",
+    "cancelled", "canceled", "stop",
+)
+_CONFIRM_TAILS = frozenset({
+    "please", "thanks", "thank you", "that", "this", "it",
+    "for me", "then", "with that", "with this", "with it",
+})
+_REJECT_TAILS = frozenset({
+    "please", "thanks", "thank you", "that", "this", "it",
+    "for now", "for me", "then", "anymore",
+})
+_SOCIAL_ONLY = frozenset({
+    "thanks", "thanks a lot", "many thanks", "thank you",
+    "thank you so much", "thank you very much",
+    "hi", "hello", "hey", "hey there", "morning", "evening",
+    "good morning", "good afternoon", "good evening", "good night",
+    "bye", "goodbye", "how are you", "how are you doing",
+})
+_YES_FAMILY = frozenset({"yes", "yeah", "yep", "yea", "sure", "ok", "okay"})
+_NO_FAMILY = frozenset({"no", "nope", "nah", "not", "never", "dont", "cancel", "stop"})
+_PROPOSAL_REFERENCE = re.compile(
+    r"\b(it|that|this|these|those)\b"
+    r"|\bthe (task|proposal|change|reminder|deadline|time|date|priority|details|summary)\b",
+    re.I,
+)
+_QUESTION_WORD = re.compile(
+    r"\b(what|when|which|how|why|is|are|can|could|do|does|did|have|has)\b", re.I
+)
+# Proposal-attribute nouns for questions ("What time did you set?"). Bare
+# "task/tasks" is deliberately excluded so task-listing questions still coach.
+_PROPOSAL_ATTR = re.compile(r"\b(time|date|reminder|deadline|priority)\b", re.I)
+_CLARIFY_HEDGE = re.compile(
+    r"\b(but|actually|wait|however|instead|hmm|maybe|mean|meant|rather|although|though)\b",
+    re.I,
+)
+_CORRECTION_HEDGE = re.compile(r"\b(instead|actually|rather)\b", re.I)
+_CORRECT_VERB = re.compile(
+    r"\b(add|create|make|schedule|remind|reschedule|move|push|change|"
+    r"update|cancel|delete|remove|rename|bump)\b",
+    re.I,
+)
+# Date/time/priority/reminder content: confirmation language carrying any of
+# these is a correction attempt ("Yes, move it to Friday"), never a bare yes.
+_DETAIL_WORD = re.compile(
+    r"\b(today|tomorrow|tonight|morning|afternoon|evening|monday|tuesday|wednesday|"
+    r"thursday|friday|saturday|sunday|next week|this week|priority|remind\w*|"
+    r"deadline|january|february|march|april|may|june|july|august|september|"
+    r"october|november|december|midnight|noon|midday)\b"
+    r"|\b\d{1,2}(?::\d{2})?\s*(a\.?m\.?|p\.?m\.?)\b"
+    r"|\b(?:at|by)\s+\d{1,2}(?::\d{2})?\b"
+    r"|\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b|\b\d{4}-\d{2}-\d{2}\b",
+    re.I,
+)
+
+
+def _match_core(norm: str, cores: tuple[str, ...], tails: frozenset[str]) -> bool:
+    for core in cores:
+        if norm == core:
+            return True
+        if norm.startswith(core + " "):
+            rest = norm[len(core) + 1:]
+            if rest in tails or rest in cores:
+                return True
+    return False
+
+
+def _classify_pending_reply(message: str) -> str:
+    """Classify a reply while a proposal awaits confirmation.
+
+    Confirm/reject fire only on confirmation language alone: any date, time,
+    priority, or reminder content vetoes a bare confirmation so corrections
+    ("Yes, move it to Friday") and chatter ("Yes, I like portfolios") can
+    never execute the old proposal.
+    """
+    norm = _normalize_confirmation_text(message)
+    if not norm:
+        return "clarify"
+    if norm in _SOCIAL_ONLY:
+        return "unrelated"
+    body = norm[7:] if norm.startswith("please ") else norm
+    if body in _AFFIRMATIVE_PHRASES or _match_core(body, _CONFIRM_CORES, _CONFIRM_TAILS):
+        if not _DETAIL_WORD.search(norm):
+            return "confirm"
+    if body in _NEGATIVE_PHRASES or _match_core(body, _REJECT_CORES, _REJECT_TAILS):
+        return "reject"
+    words = norm.split()
+    if (
+        words
+        and (words[0] in _YES_FAMILY or words[0] in ("no", "nope", "nah"))
+        and (_DETAIL_WORD.search(message) or _CORRECT_VERB.search(message))
+    ):
+        # "Yes, move it to Friday": confirmation language carrying a
+        # correction revises the proposal instead of confirming it.
+        return "correct"
+    if is_action_request(message):
+        if _PROPOSAL_REFERENCE.search(message) or _CORRECTION_HEDGE.search(message):
+            return "correct"
+        return "new_action"
+    if (
+        _PROPOSAL_REFERENCE.search(message)
+        or (
+            _QUESTION_WORD.search(message)
+            and (
+                _PROPOSAL_REFERENCE.search(message)
+                or _PROPOSAL_ATTR.search(message)
+                or len(words) <= 2
+            )
+        )
+        or (len(words) <= 8 and any(word in _YES_FAMILY or word in _NO_FAMILY for word in words))
+        or _CLARIFY_HEDGE.search(message)
+        or len(words) <= 3
+    ):
+        return "clarify"
+    return "unrelated"
 
 
 async def _applicable_pending_action(
@@ -576,6 +767,52 @@ async def _resolve_task_selection(
         pending_action_id=action_service.opaque_action_reference(user_id, staged.id),
         pending_action_summary=sanitize_assistant_response(summary),
         pending_action_kind=original_tool,
+    )
+
+
+async def _reply_pending_clarification(
+    db: AsyncSession,
+    user_id: UUID,
+    conversation,
+    pending: PendingAction,
+    message: str,
+    idempotency_key,
+) -> ChatResponse:
+    """Deterministic reply that keeps the proposal intact; no model call."""
+    if pending.tool_name == action_service.SELECT_TASK_TOOL:
+        stored = pending.arguments or {}
+        candidates = stored.get("candidates") or []
+        final_message = (
+            _selection_list_text(candidates)
+            if candidates
+            else "Which task did you mean? Reply with its number."
+        )
+    else:
+        summary = sanitize_assistant_response(pending.summary or "")
+        final_message = (
+            "I haven't changed anything yet. "
+            + (f"{summary} " if summary else "")
+            + "Reply Yes to confirm, No to cancel \u2014 or describe the "
+            + "correction (for example: 'Move it to Friday at 5pm')."
+        )
+    interaction = AIInteraction(
+        user_id=user_id,
+        conversation_id=conversation.id,
+        intent="task_action_clarification",
+        question=message,
+        response=final_message,
+        status="success",
+        idempotency_key=idempotency_key,
+    )
+    conversation.updated_at = datetime.now(timezone.utc)
+    db.add(interaction)
+    replayed = await _commit_chat_interaction(db, user_id, idempotency_key)
+    if replayed:
+        return replayed
+    return ChatResponse(
+        intent="task_action_clarification",
+        message=final_message,
+        conversation_id=conversation.id,
     )
 
 
@@ -1050,6 +1287,8 @@ async def _recover_text_action(
     conversation_id,
     text: str | None,
     coaching,
+    allowed_tool_names: frozenset[str] | None = None,
+    allow_tools: bool | None = None,
 ) -> tuple[str, dict] | None:
     """Stage ONE action leaked as model text, or None when unsafe.
 
@@ -1065,8 +1304,8 @@ async def _recover_text_action(
     tool_name, arguments = parsed
     if tool_name in ("delete_task", "select_task", "complete_task"):
         return None
-    if coaching.allow_tools:
-        if tool_name not in coaching.allowed_tool_names:
+    if allow_tools if allow_tools is not None else coaching.allow_tools:
+        if tool_name not in (allowed_tool_names or coaching.allowed_tool_names):
             return None
     elif tool_name not in ("create_task", "update_task"):
         return None
@@ -1163,10 +1402,34 @@ async def _handle_chat_inner(
         if selection is not None:
             return selection
         # No selectable match: fall through to normal coaching.
+    identity_response = gemini.provider_identity_answer(message)
+    if identity_response:
+        conversation.updated_at = datetime.now(timezone.utc)
+        interaction = AIInteraction(
+            user_id=user_id,
+            conversation_id=conversation.id,
+            intent="provider_identity",
+            question=message,
+            response=identity_response,
+            status="success",
+            idempotency_key=idempotency_key,
+        )
+        db.add(interaction)
+        replayed = await _commit_chat_interaction(db, user_id, idempotency_key)
+        if replayed:
+            return replayed
+        return ChatResponse(
+            intent="provider_identity",
+            message=identity_response,
+            conversation_id=conversation.id,
+        )
+
+    correction_pending = None
     if applicable_pending is not None:
         applicable_pending_id = applicable_pending.id
-        choice = _confirmation_choice(message)
-        if choice is not None:
+        reply_kind = _classify_pending_reply(message)
+        if reply_kind in ("confirm", "reject"):
+            choice = reply_kind == "confirm"
             outcome = (
                 await action_service.confirm_pending_action(
                     db, user, applicable_pending_id, commit=False
@@ -1226,27 +1489,15 @@ async def _handle_chat_inner(
                     else None
                 ),
             )
-        if _AMBIGUOUS_CONFIRMATION.match(message.strip()):
-            final_message = "Please confirm or reject the proposed action using its buttons, or reply with a clear Yes or No."
-            interaction = AIInteraction(
-                user_id=user_id,
-                conversation_id=conversation.id,
-                intent="task_action_confirmation",
-                question=message,
-                response=final_message,
-                status="success",
-                idempotency_key=idempotency_key,
+        elif reply_kind == "clarify":
+            return await _reply_pending_clarification(
+                db, user_id, conversation, applicable_pending, message, idempotency_key
             )
-            conversation.updated_at = datetime.now(timezone.utc)
-            db.add(interaction)
-            replayed = await _commit_chat_interaction(db, user_id, idempotency_key)
-            if replayed:
-                return replayed
-            return ChatResponse(
-                intent="task_action_confirmation",
-                message=final_message,
-                conversation_id=conversation.id,
-            )
+        elif reply_kind == "correct":
+            # Re-propose below through the normal tool path; the old proposal
+            # is superseded only when the new one is actually staged.
+            correction_pending = applicable_pending
+        # new_action / unrelated fall through to normal handling.
     elif latest_is_stale_proposal and _AMBIGUOUS_CONFIRMATION.match(message.strip()):
         final_message = "That proposal is no longer waiting for confirmation. Ask me to prepare it again if you still want the change."
         interaction = AIInteraction(
@@ -1267,28 +1518,6 @@ async def _handle_chat_inner(
         return ChatResponse(
             intent="task_action_confirmation",
             message=final_message,
-            conversation_id=conversation.id,
-        )
-
-    identity_response = gemini.provider_identity_answer(message)
-    if identity_response:
-        conversation.updated_at = datetime.now(timezone.utc)
-        interaction = AIInteraction(
-            user_id=user_id,
-            conversation_id=conversation.id,
-            intent="provider_identity",
-            question=message,
-            response=identity_response,
-            status="success",
-            idempotency_key=idempotency_key,
-        )
-        db.add(interaction)
-        replayed = await _commit_chat_interaction(db, user_id, idempotency_key)
-        if replayed:
-            return replayed
-        return ChatResponse(
-            intent="provider_identity",
-            message=identity_response,
             conversation_id=conversation.id,
         )
 
@@ -1319,14 +1548,23 @@ async def _handle_chat_inner(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="AI features are turned off for this account",
         )
+    allowed_tool_names = coaching.allowed_tool_names
+    allow_tools = coaching.allow_tools
+    if correction_pending is not None:
+        # A correction always re-proposes through tools. This can only stage:
+        # a correction turn necessarily has history (the proposal exchange),
+        # so confirmation is always forced and nothing executes directly.
+        allow_tools = True
+        if correction_pending.tool_name in tool_executor.SUPPORTED_TOOLS:
+            allowed_tool_names = allowed_tool_names | {correction_pending.tool_name}
     try:
         generated = await asyncio.to_thread(
             gemini.generate_chat_response_with_tools,
             coaching.system_prompt,
             coaching.history,
             message,
-            allow_tools=coaching.allow_tools,
-            allowed_tool_names=coaching.allowed_tool_names,
+            allow_tools=allow_tools,
+            allowed_tool_names=allowed_tool_names,
             context_payload=coaching.context_payload,
         )
         model_input_tokens = generated.get("input_tokens")
@@ -1344,13 +1582,21 @@ async def _handle_chat_inner(
         outcome = None
         if tool_call is None:
             recovered = await _recover_text_action(
-                db, user, conversation.id, generated.get("text"), coaching
+                db,
+                user,
+                conversation.id,
+                generated.get("text"),
+                coaching,
+                allowed_tool_names,
+                allow_tools,
             )
             if recovered is None:
                 final_message = _safe_model_response(
                     generated.get("text"),
                     action_requested=coaching.plan.action_intent,
                     tool_called=False,
+                    tools_offered=allow_tools,
+                    pending_open=applicable_pending is not None,
                 )
             else:
                 tool_name, outcome = recovered
@@ -1371,8 +1617,8 @@ async def _handle_chat_inner(
                 tool_name=tool_name,
                 arguments=arguments,
                 eligible=(
-                    coaching.allow_tools
-                    and tool_name in coaching.allowed_tool_names
+                    allow_tools
+                    and tool_name in allowed_tool_names
                 ),
                 force_confirmation=coaching.require_confirmation,
                 request_message=coaching.action_request_message,
@@ -1409,11 +1655,26 @@ async def _handle_chat_inner(
         )
         raise AIRequestError(failure, request_id) from error
 
+    if correction_pending is not None and pending_action_id is None:
+        # No replacement was staged: keep the old proposal and say so.
+        return await _reply_pending_clarification(
+            db, user_id, conversation, correction_pending, message, idempotency_key
+        )
+    superseded_action_id = None
+    if correction_pending is not None and pending_action_id is not None:
+        await action_service.reject_pending_action(
+            db, user, correction_pending.id, commit=False,
+            outcome_extra={"superseded": True},
+        )
+        superseded_action_id = correction_pending.id
+
     conversation.updated_at = datetime.now(timezone.utc)
     interaction = AIInteraction(
         user_id=user_id,
         conversation_id=conversation.id,
         pending_action_id=pending_action_id,
+        resolved_action_id=superseded_action_id,
+        resolved_action_status="rejected" if superseded_action_id else None,
         intent=intent,
         question=message,
         response=final_message,
@@ -1449,5 +1710,11 @@ async def _handle_chat_inner(
         ),
         pending_action_summary=pending_action_summary,
         pending_action_kind=pending_action_kind,
+        resolved_action_id=(
+            action_service.opaque_action_reference(user_id, superseded_action_id)
+            if superseded_action_id
+            else None
+        ),
+        resolved_action_status="rejected" if superseded_action_id else None,
         memory_sources=coaching.memory_sources,
     )
