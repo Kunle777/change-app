@@ -309,8 +309,12 @@ class PendingFirstChatTests(unittest.IsolatedAsyncioTestCase):
         old = _pending_row(pending_id)
         user = SimpleNamespace(id=uuid.uuid4())
         db = FakeSession()
+        # Reads in order: open proposals, AI-processing access, duplicate
+        # proposal check (finds nothing, so the correction stages), then the
+        # supersede-reject of the old proposal.
         db.execute = AsyncMock(side_effect=[
             FakeResult([old]),
+            FakeResult(None),
             FakeResult(None),
             FakeResult(old),
         ])

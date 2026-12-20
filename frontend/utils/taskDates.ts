@@ -1,3 +1,9 @@
+/**
+ * Single overdue definition, shared with the API (`get_overdue_tasks`) and
+ * coaching context (`task_context._is_overdue`): an open task whose due
+ * instant falls on a past calendar day in the user's timezone. Past days
+ * only, for timed and date-only deadlines alike.
+ */
 export function isTaskOverdue(
   dueDate: string | null | undefined,
   status: string | null | undefined,

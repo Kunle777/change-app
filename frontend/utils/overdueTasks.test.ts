@@ -37,7 +37,7 @@ describe('getOverdueTasks', () => {
 
     expect(result).toEqual({ count: 7, tasks: [] });
     expect(fetchMock).toHaveBeenCalledWith(
-      'https://api.example.test/api/tasks/overdue?limit=5',
+      'https://api.example.test/api/tasks/overdue?limit=5&timezone=Africa%2FLagos',
       expect.objectContaining({ headers: { Authorization: 'Bearer [REDACTED]' } }),
     );
   });
@@ -48,7 +48,7 @@ describe('getOverdueTasks', () => {
     await getOverdueTasks();
 
     expect(fetchMock).toHaveBeenCalledWith(
-      'https://api.example.test/api/tasks/overdue?limit=20',
+      'https://api.example.test/api/tasks/overdue?limit=20&timezone=Africa%2FLagos',
       expect.anything(),
     );
   });

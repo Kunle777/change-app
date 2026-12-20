@@ -22,6 +22,9 @@ describe('chatSafety', () => {
       'I will call update_task({"task_name": "X"}) for you.',
       'update_task payload: title=X. Confirm?',
       'Calling create_task now.',
+      'Calling complete_task now.',
+      'I will call delete_task({"task_name": "X"}) for you.',
+      'select_task payload: title=X. Confirm?',
     ]) {
       expect(containsToolShapedContent(text)).toBe(true);
       expect(sanitizeChatText(text)).toBe(CHAT_SAFETY_FALLBACK);

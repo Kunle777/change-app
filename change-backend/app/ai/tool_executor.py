@@ -108,6 +108,20 @@ def _parse_reminder_time(
 
 REMINDER_DEFAULT_ADVANCE = timedelta(minutes=30)
 
+# Reminder-default matrix (audited; keep this comment true):
+# - Chat create, timed deadline, no explicit reminder ............ 30-min default
+# - Chat create, timed deadline, reminder declined ............... none (declined)
+# - Chat create, date-only or unscheduled ........................ none, never timed
+# - Chat update, deadline change on a reminder-less task ......... 30-min default
+# - Chat update, deadline unchanged or reminder already set ...... untouched
+# - Manual create (app saves all-day + optional explicit time) .... none invented
+# - PATCH / reschedule ........................................... untouched
+# - Snooze with no time .......................................... now + 10 minutes
+# - Recurrence series ............................................ reminder = start time
+# The chat-only 30-minute default is deliberate: chat turns a spoken time
+# into a notification, while manual editing shows the reminder field and
+# must never surprise the user with one they did not pick.
+
 _REMINDER_DECLINE_CUE = re.compile(
     r"\b(no reminders?|don't remind|do not remind|without (a )?reminders?|"
     r"no notifications?|don't notify|do not notify|"

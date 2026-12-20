@@ -13,6 +13,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import DateTimePicker from '@react-native-community/datetimepicker';
+import * as Crypto from 'expo-crypto';
 import { Ionicons } from '@expo/vector-icons';
 import { useColors } from '../theme/colors';
 import Button from '../components/ui/Button';
@@ -103,6 +104,10 @@ export default function CreateTaskScreen({ route, navigation }: any) {
   // Button disables on re-render, but two taps in the same frame would both
   // fire: the ref is the actual duplicate-submission guard.
   const saveInFlight = useRef(false);
+  // Server-side duplicate guard for creates: one key per unsaved form, so a
+  // retry after a network failure replays the original row instead of
+  // creating a twin. Reset only once the save fully succeeds.
+  const createKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (isEdit) loadExistingTask();
@@ -208,7 +213,11 @@ export default function CreateTaskScreen({ route, navigation }: any) {
       if (isEdit) {
         ({ task: savedTask, reminder: reminderResult } = await updateTask(taskId!, payload));
       } else {
-        ({ task: savedTask, reminder: reminderResult } = await createTask(payload));
+        if (!createKeyRef.current) createKeyRef.current = Crypto.randomUUID();
+        ({ task: savedTask, reminder: reminderResult } = await createTask(
+          payload,
+          createKeyRef.current,
+        ));
       }
       taskWasSaved = true;
 
@@ -251,6 +260,7 @@ export default function CreateTaskScreen({ route, navigation }: any) {
         ]);
       }
 
+      createKeyRef.current = null;
       navigation.goBack();
     } catch (err: any) {
       Alert.alert(

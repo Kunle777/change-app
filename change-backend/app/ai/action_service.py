@@ -1,4 +1,5 @@
 import uuid
+import json
 import logging
 import hashlib
 import hmac
@@ -6,6 +7,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.models import PendingAction, PendingActionStatus
@@ -26,6 +28,68 @@ _ACTION_REFERENCE_PATTERN = re.compile(r"^pa_[0-9a-f]{64}$")
 SELECT_TASK_TOOL = "select_task"
 SELECTION_CANDIDATE_LIMIT = 5
 logger = logging.getLogger(__name__)
+
+
+def _action_fingerprint(tool_name: str, safe_arguments: dict) -> str | None:
+    """Stable identity of one staged logical action, or None when it has none.
+
+    Selection prompts carry no single action, so they never fingerprint.
+    Snapshots (`_expected_state`) are excluded: two proposals for the same
+    change stay identical even if the task moved between them (the stale
+    check still guards execution). Titles compare case- and
+    whitespace-insensitively so "Call Mum" and "call mum" dedupe.
+    """
+    if tool_name == SELECT_TASK_TOOL or not isinstance(safe_arguments, dict):
+        return None
+    if tool_name == "create_task":
+        title = safe_arguments.get("title")
+        if not isinstance(title, str):
+            return None
+        identity = {
+            "tool": tool_name,
+            "title": " ".join(title.split()).casefold(),
+            "due_date": safe_arguments.get("due_date"),
+            "due_date_is_all_day": safe_arguments.get("due_date_is_all_day"),
+            "reminder_time": safe_arguments.get("reminder_time"),
+            "priority": safe_arguments.get("priority"),
+        }
+    elif tool_name in CONFIRMATION_REQUIRED_TOOLS:
+        task_id = safe_arguments.get("task_id")
+        if not isinstance(task_id, str):
+            return None
+        identity = {"tool": tool_name, "task_id": task_id}
+        for key in sorted(safe_arguments):
+            if key in ("task_id", "_expected_state"):
+                continue
+            identity[key] = safe_arguments[key]
+    else:
+        return None
+    canonical = json.dumps(identity, sort_keys=True, default=str)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+async def _find_open_fingerprint(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    fingerprint: str,
+) -> PendingAction | None:
+    """The still-open proposal with this fingerprint in this conversation.
+
+    Resolved and expired rows never match, so two genuinely separate tasks
+    with identical details — proposed at different times or in different
+    conversations — always stage normally.
+    """
+    result = await db.execute(
+        select(PendingAction).where(
+            PendingAction.user_id == user_id,
+            PendingAction.conversation_id == conversation_id,
+            PendingAction.action_fingerprint == fingerprint,
+            PendingAction.status == PendingActionStatus.PENDING.value,
+            PendingAction.expires_at > datetime.now(timezone.utc),
+        )
+    )
+    return result.scalar_one_or_none()
 
 
 def opaque_action_reference(user_id: uuid.UUID, pending_id: uuid.UUID) -> str:
@@ -97,9 +161,42 @@ async def handle_tool_call(
                 )
             return validated
         safe_arguments, summary = validated
-        pending = await stage_pending_action(
-            db, user, conversation_id, tool_name, safe_arguments, summary
-        )
+        fingerprint = _action_fingerprint(tool_name, safe_arguments)
+        if fingerprint is not None:
+            # A repeated submission of the same open proposal (retry, double
+            # tap, different request key) reuses it instead of staging a
+            # twin the user could confirm twice.
+            existing = await _find_open_fingerprint(
+                db, user.id, conversation_id, fingerprint
+            )
+            if existing is not None:
+                return {
+                    "status": "awaiting_confirmation",
+                    "pending_action_id": str(existing.id),
+                    "summary": existing.summary,
+                    "kind": tool_name,
+                }
+        try:
+            pending = await stage_pending_action(
+                db, user, conversation_id, tool_name, safe_arguments, summary
+            )
+        except IntegrityError:
+            # Lost a concurrent identical staging: the winner holds the open
+            # row, so roll back only this flush and return it. The rollback
+            # is safe here because the caller has nothing else pending yet —
+            # the interaction row is added after this returns.
+            await db.rollback()
+            existing = await _find_open_fingerprint(
+                db, user.id, conversation_id, fingerprint or ""
+            )
+            if existing is None:
+                raise
+            return {
+                "status": "awaiting_confirmation",
+                "pending_action_id": str(existing.id),
+                "summary": existing.summary,
+                "kind": tool_name,
+            }
         return {
             "status": "awaiting_confirmation",
             "pending_action_id": str(pending.id),
@@ -131,6 +228,7 @@ async def stage_pending_action(
         tool_name=tool_name,
         summary=summary,
         arguments=safe_arguments,
+        action_fingerprint=_action_fingerprint(tool_name, safe_arguments),
         status=PendingActionStatus.PENDING.value,
         expires_at=datetime.now(timezone.utc) + PENDING_ACTION_TTL,
     )

@@ -8,6 +8,10 @@ class ChatRequest(BaseModel):
     message: str = Field(max_length=4000)
     conversation_id: UUID | None = None
     idempotency_key: UUID | None = None
+    # Device IANA timezone for this request. When valid it wins over the
+    # stored zone so travel never schedules against a stale one; when
+    # missing or invalid the stored zone (then Lagos) applies.
+    timezone: str | None = Field(default=None, max_length=64)
 
 
 class GeminiTtsRequest(BaseModel):

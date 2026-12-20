@@ -58,6 +58,11 @@ class PendingAction(Base):
     tool_name: Mapped[str] = mapped_column(String(50), nullable=False)
     summary: Mapped[str] = mapped_column(String(300), nullable=False)
     arguments: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    # Stable identity of the staged logical action (see
+    # action_service._action_fingerprint). NULL for selection prompts, which
+    # carry no single action. A partial unique index over open rows turns a
+    # repeated identical submission into a reuse of this row.
+    action_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     outcome: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     status: Mapped[str] = mapped_column(
         String(20), nullable=False, default=PendingActionStatus.PENDING.value,

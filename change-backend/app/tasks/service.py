@@ -3,6 +3,7 @@ import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from fastapi import HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, and_, or_, func
 from app.ai.prompt_builder import build_system_prompt_for_user
@@ -90,6 +91,7 @@ async def create_task(
     user_id: uuid.UUID,
     *,
     commit: bool = True,
+    client_request_key: uuid.UUID | None = None,
 ):
     rule = task_data.recurrence_rule
     series = None
@@ -144,6 +146,7 @@ async def create_task(
         series_id=series.id if series else None,
         occurrence_date=series.start_date if series else None,
         calendar_sync=task_data.calendar_sync,
+        client_request_key=client_request_key,
     )
     db.add(db_task)
     await db.flush()
@@ -160,6 +163,47 @@ async def create_task(
     else:
         await db.flush()
     return db_task
+
+
+async def _find_task_by_request_key(
+    db: AsyncSession, user_id: uuid.UUID, request_key: uuid.UUID
+):
+    result = await db.execute(
+        select(Task).where(
+            Task.user_id == user_id,
+            Task.client_request_key == request_key,
+        )
+    )
+    return result.scalar_one_or_none()
+
+
+async def create_task_idempotent(
+    db: AsyncSession,
+    task_data: TaskCreate,
+    user_id: uuid.UUID,
+    request_key: uuid.UUID,
+) -> tuple:
+    """Create one task per client request key; retries return the original.
+
+    Returns (task, created). Ownership is part of the lookup, so a key only
+    ever replays its own user's submission. Two concurrent identical
+    submissions serialize on the partial unique index: the loser rolls back
+    and returns the winner's row instead of a duplicate.
+    """
+    existing = await _find_task_by_request_key(db, user_id, request_key)
+    if existing is not None:
+        return existing, False
+    try:
+        task = await create_task(
+            db, task_data, user_id, client_request_key=request_key
+        )
+    except IntegrityError:
+        await db.rollback()
+        existing = await _find_task_by_request_key(db, user_id, request_key)
+        if existing is None:
+            raise
+        return existing, False
+    return task, True
 
 async def get_tasks_for_user(db: AsyncSession, user_id: uuid.UUID):
     cutoff = datetime.now(timezone.utc) - timedelta(days=7)
@@ -426,6 +470,14 @@ async def get_overdue_tasks(
     timezone_name: str | None = None,
     limit: int = 20,
 ) -> dict:
+    """Overdue means due strictly before the start of today in the user's zone.
+
+    This is the single definition shared with coaching context
+    (`task_context._is_overdue`) and the app (`isTaskOverdue`): past days
+    only, for timed and date-only deadlines alike. Callers pass the device
+    zone so the day query and the overdue query resolve midnight from the
+    same source and no task lands in both.
+    """
     start_of_today = _local_day_start_utc(timezone_name)
     base_filter = and_(
         Task.user_id == user_id,

@@ -1,5 +1,6 @@
 import { getAuthHeader } from './supabase';
 import { API_BASE_URL } from './api';
+import { localTimeZone } from '../utils/localDate';
 
 export type ChatConversation = { id: string; title: string; updated_at: string };
 export type ChatConversationTurn = {
@@ -90,6 +91,7 @@ export async function sendChatMessage(
         message,
         conversation_id: conversationId ?? undefined,
         idempotency_key: idempotencyKey,
+        timezone: localTimeZone(),
       }),
     });
     const requestId = response.headers.get('x-request-id') ?? undefined;

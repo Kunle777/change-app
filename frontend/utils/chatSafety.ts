@@ -5,7 +5,7 @@
  * User messages are never filtered: echoing the user's own words is honest.
  */
 
-const TOOL_NAME_MENTION = /\b(create_task|update_task|delete_task|select_task)\b/i;
+const TOOL_NAME_MENTION = /\b(create_task|update_task|delete_task|select_task|complete_task)\b/i;
 const MUTATION_KEY_JSON = /"(task_name|due_date|due_date_is_all_day|priority|task_id)"\s*:/;
 const TITLE_KEY_JSON = /"title"\s*:/;
 const FENCED_BLOCK = /```[\s\S]*?```/;

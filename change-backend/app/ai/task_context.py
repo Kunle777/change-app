@@ -101,13 +101,18 @@ def _start_of_local_day(zone: ZoneInfo, now: datetime | None = None) -> datetime
     return datetime.combine(local.date(), time.min, tzinfo=zone).astimezone(timezone.utc)
 
 
-def _is_overdue(task: Task, now: datetime, today_start: datetime) -> bool:
+def _is_overdue(task: Task, today_start: datetime) -> bool:
+    """Single overdue definition, shared with the tasks API and the app.
+
+    Overdue means an open task whose deadline instant is strictly before
+    the start of today in the user's timezone — day-granular for every
+    deadline type. A timed task due earlier this evening therefore flips
+    at midnight, exactly like the Overdue screen (`get_overdue_tasks`)
+    and the app's date compare (`isTaskOverdue`).
+    """
     if task.due_date is None:
         return False
-    due_date = _fmt_aware(task.due_date)
-    if getattr(task, "due_date_is_all_day", None) is None:
-        return due_date < today_start
-    return due_date < now
+    return _fmt_aware(task.due_date) < today_start
 
 
 def _fmt_aware(value: datetime) -> datetime:
@@ -354,7 +359,7 @@ async def load_task_facts(
                 # and ordering, first OPEN_LIMIT of the prefetched list.
                 open_tasks = list(prefetched_open[:OPEN_LIMIT])
             overdue = [
-                task for task in open_tasks if _is_overdue(task, now, today_start)
+                task for task in open_tasks if _is_overdue(task, today_start)
             ][:OVERDUE_LIMIT]
             upcoming_end = today_start + timedelta(days=UPCOMING_DAYS)
             upcoming = [

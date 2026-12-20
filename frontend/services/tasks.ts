@@ -41,10 +41,17 @@ interface TaskInput {
  */
 export type TaskMutationResult = { task: Task; reminder: ScheduleResult | null };
 
-export async function createTask(input: TaskInput): Promise<TaskMutationResult> {
+export async function createTask(
+  input: TaskInput,
+  idempotencyKey?: string,
+): Promise<TaskMutationResult> {
+  const authHeaders = await getAuthHeader();
   const res = await fetch(`${API_BASE_URL}/api/tasks`, {
     method: 'POST',
-    headers: await getAuthHeader(),
+    headers: {
+      ...authHeaders,
+      ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+    },
     body: JSON.stringify(input),
   });
   if (!res.ok) {
@@ -284,8 +291,13 @@ export async function getUndatedTasks(): Promise<Task[]> {
 
 export type OverdueTasksResult = { count: number; tasks: Task[] };
 
-export async function getOverdueTasks(limit = 20): Promise<OverdueTasksResult> {
-  const params = new URLSearchParams({ limit: String(limit) });
+export async function getOverdueTasks(
+  limit = 20,
+  timezone = localTimeZone(),
+): Promise<OverdueTasksResult> {
+  // Same device zone as the day query: both resolve midnight from one
+  // source, so a near-midnight task cannot land in both lists.
+  const params = new URLSearchParams({ limit: String(limit), timezone });
   const response = await fetch(`${API_BASE_URL}/api/tasks/overdue?${params}`, {
     headers: await getAuthHeader(),
   });

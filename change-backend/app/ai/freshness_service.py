@@ -60,6 +60,29 @@ def effective_timezone_name(user) -> str:
     return user.last_active_timezone or DEFAULT_TIMEZONE
 
 
+def apply_request_timezone(user, timezone_name: str | None) -> str:
+    """Effective timezone for one request, refreshing the stored zone.
+
+    A valid per-request zone wins and is written back to the loaded user
+    (persisted by the request's own commits) so later reads — overdue
+    queries, freshness, date endpoints — stop using the stale value after
+    travel. Invalid or missing zones fall back to the stored zone, then
+    Lagos; stored UTC timestamps are never rewritten, only reinterpreted
+    for display and day boundaries.
+    """
+    stored = getattr(user, "last_active_timezone", None) or DEFAULT_TIMEZONE
+    if not timezone_name:
+        return stored
+    try:
+        ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
+        logger.warning("Invalid per-request timezone; using the stored zone")
+        return stored
+    if timezone_name != getattr(user, "last_active_timezone", None):
+        user.last_active_timezone = timezone_name
+    return timezone_name
+
+
 async def resolve_user_timezone(
     db: AsyncSession,
     user_id: uuid.UUID,

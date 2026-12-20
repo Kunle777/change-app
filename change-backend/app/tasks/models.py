@@ -103,6 +103,12 @@ class Task(Base):
     completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     is_deleted: Mapped[bool] = mapped_column(Boolean, server_default="false")
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Caller-supplied idempotency key for POST /api/tasks. Retries reuse the
+    # key and return the original row; NULL (chat path, legacy rows) never
+    # collides thanks to the partial unique index.
+    client_request_key: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
 
 
 class TaskEvent(Base):

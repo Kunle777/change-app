@@ -49,13 +49,14 @@ class ReconciliationGraphTests(unittest.TestCase):
         for downs in revisions.values():
             referenced.update(downs)
         heads = set(revisions) - referenced
-        self.assertEqual(heads, {"5c46d521a820"})
+        self.assertEqual(heads, {"a7e4c1d9f306"})
         self.assertEqual(revisions["bad3ba06abc1"], {"940c8deb1275"})
         self.assertEqual(revisions["d9e8f7a6b5c4"], {"bad3ba06abc1"})
         self.assertEqual(revisions["e4b7c2d9f1a3"], {"d9e8f7a6b5c4"})
         self.assertEqual(revisions["f17a9d2c4b60"], {"e4b7c2d9f1a3"})
         self.assertEqual(revisions["c6a9e3d1b742"], {"f17a9d2c4b60"})
         self.assertEqual(revisions["5c46d521a820"], {"c6a9e3d1b742"})
+        self.assertEqual(revisions["a7e4c1d9f306"], {"5c46d521a820"})
 
     def test_merge_remains_reconciliation_point(self):
         revisions = _parse_graph()

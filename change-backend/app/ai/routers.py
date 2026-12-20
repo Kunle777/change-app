@@ -25,7 +25,7 @@ from app.ai import context_service
 from app.ai import action_service
 from app.ai import gemini
 from app.memory.policy import ai_processing_allowed, lock_ai_processing_access
-from app.ai.freshness_service import effective_timezone_name
+from app.ai.freshness_service import apply_request_timezone, effective_timezone_name
 from app.ai.prompt_builder import build_system_prompt_for_user
 from app.checkins import service as checkin_service
 from app.ai.errors import AIRequestError, classify_ai_failure
@@ -228,6 +228,7 @@ async def chat_with_ai_route(
     # expires ORM attributes, and touching current_user.id afterwards
     # raises MissingGreenlet instead of refunding (seen live on a 503).
     user_id = current_user.id
+    request_timezone = apply_request_timezone(current_user, payload.timezone)
     async with service.idempotency_lock(db, user_id, payload.idempotency_key):
         try:
             access = await ai_processing_allowed(db, user_id, user=current_user)
@@ -258,7 +259,7 @@ async def chat_with_ai_route(
                     current_user,
                     payload.message,
                     payload.conversation_id,
-                    current_user.last_active_timezone,
+                    request_timezone,
                     payload.idempotency_key,
                     request_id=request.state.request_id,
                 )

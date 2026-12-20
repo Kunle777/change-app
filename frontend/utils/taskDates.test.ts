@@ -27,6 +27,19 @@ describe('isTaskOverdue', () => {
     expect(isTaskOverdue(tomorrow, 'pending')).toBe(false);
   });
 
+  it('does not flag a timed task due earlier this evening', () => {
+    // Same-evening dues flip at midnight, like the API and coaching context.
+    jest.useFakeTimers().setSystemTime(new Date(2026, 5, 15, 21, 30, 0));
+    try {
+      const earlierThisEvening = new Date(2026, 5, 15, 18, 0, 0).toISOString();
+      const yesterdayEvening = new Date(2026, 5, 14, 18, 0, 0).toISOString();
+      expect(isTaskOverdue(earlierThisEvening, 'pending')).toBe(false);
+      expect(isTaskOverdue(yesterdayEvening, 'pending')).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('never flags undated, completed, cancelled, or unreadable dues', () => {
     expect(isTaskOverdue(null, 'pending')).toBe(false);
     expect(isTaskOverdue(undefined, 'pending')).toBe(false);

@@ -61,6 +61,15 @@ describe('chat request timeout', () => {
     expect(JSON.parse(init.body)).not.toHaveProperty('conversation_id');
   });
 
+  it('sends the device timezone so travel never schedules stale', async () => {
+    await sendChatMessage('hello', null, 'key-1');
+
+    const [, init] = fetchMock.mock.calls[0];
+    expect(JSON.parse(init.body).timezone).toBe(
+      Intl.DateTimeFormat().resolvedOptions().timeZone || 'Africa/Lagos',
+    );
+  });
+
   it('maps an abort to a retryable request_timeout error', async () => {
     const abort = new Error('aborted');
     abort.name = 'AbortError';

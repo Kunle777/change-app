@@ -22,9 +22,15 @@ FOUND = RetrievalResult(
 NONE = RetrievalResult("none_found", mode="vector")
 
 
+class _EmptyResult:
+    def scalar_one_or_none(self):
+        return None
+
+
 class FakeSession:
     def __init__(self):
-        self.execute = AsyncMock()
+        # No open proposals: the duplicate-staging check finds nothing.
+        self.execute = AsyncMock(return_value=_EmptyResult())
         self.add = Mock()
         self.flush = AsyncMock()
         self.commit = AsyncMock()

@@ -149,10 +149,23 @@ async def get_undated_tasks_route(
 @router.post("", response_model=TaskResponse)
 async def create_task_route(
     data: TaskCreate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user:User = Depends(get_current_user),
 ):
-    
+    request_key = request.headers.get("idempotency-key")
+    if request_key is not None:
+        try:
+            key = uuid.UUID(request_key)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Idempotency-Key must be a UUID",
+            ) from error
+        task, _ = await service.create_task_idempotent(
+            db, data, current_user.id, key
+        )
+        return _serialize_task(task, current_user.id)
     task = await service.create_task(db, data, current_user.id)
     return _serialize_task(task, current_user.id)
 class OverdueResponse(BaseModel):
@@ -163,13 +176,22 @@ class OverdueResponse(BaseModel):
 @router.get("/overdue", response_model=OverdueResponse)
 async def get_overdue_tasks_route(
     limit: int = Query(default=20, ge=1, le=100),
+    timezone_name: str | None = Query(default=None, alias="timezone"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    if timezone_name is not None:
+        try:
+            ZoneInfo(timezone_name)
+        except ZoneInfoNotFoundError as error:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="timezone must be a valid IANA time zone",
+            ) from error
     result = await service.get_overdue_tasks(
         db,
         current_user.id,
-        current_user.last_active_timezone,
+        timezone_name or current_user.last_active_timezone,
         limit=limit,
     )
     return {

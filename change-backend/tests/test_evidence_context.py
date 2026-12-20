@@ -138,11 +138,17 @@ class EvidenceContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("deadline: 2026-10-15 (time unspecified", rendered)
         self.assertIn("reminder: 2026-10-15 17:15", rendered)
 
-    def test_timed_task_becomes_overdue_after_its_time_but_all_day_does_not(self):
-        now = datetime(2026, 10, 15, 17, 0, tzinfo=timezone.utc)
+    def test_overdue_is_day_granular_for_every_deadline_type(self):
+        # Single overdue definition (§4F): coaching used to flag same-evening
+        # timed tasks while the Overdue screen and the app wait for midnight.
+        # All three now agree that only past days are overdue.
         today_start = datetime(2026, 10, 14, 23, 0, tzinfo=timezone.utc)
-        timed = SimpleNamespace(
+        timed_today = SimpleNamespace(
             due_date=datetime(2026, 10, 15, 16, 15, tzinfo=timezone.utc),
+            due_date_is_all_day=False,
+        )
+        timed_yesterday = SimpleNamespace(
+            due_date=datetime(2026, 10, 14, 16, 15, tzinfo=timezone.utc),
             due_date_is_all_day=False,
         )
         all_day = SimpleNamespace(
@@ -154,9 +160,10 @@ class EvidenceContextTests(unittest.IsolatedAsyncioTestCase):
             due_date_is_all_day=None,
         )
 
-        self.assertTrue(_is_overdue(timed, now, today_start))
-        self.assertFalse(_is_overdue(all_day, now, today_start))
-        self.assertFalse(_is_overdue(legacy, now, today_start))
+        self.assertFalse(_is_overdue(timed_today, today_start))
+        self.assertTrue(_is_overdue(timed_yesterday, today_start))
+        self.assertFalse(_is_overdue(all_day, today_start))
+        self.assertFalse(_is_overdue(legacy, today_start))
 
     async def test_direct_checkin_question_uses_original_source_without_vector_memory(self):
         user_id = uuid.uuid4()
