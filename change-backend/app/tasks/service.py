@@ -22,7 +22,10 @@ from app.ai import gemini
 from app.ai.safe_text import redact_internal_identifiers
 from dateutil.relativedelta import relativedelta
 from app.tasks.task_event_service import log_task_event
-from app.tasks.recurrence_service import stop_task_series
+from app.tasks.recurrence_service import (
+    get_completed_recurring_tasks,
+    stop_task_series,
+)
 from app.users.models import User
 from app.memory.policy import lock_ai_processing_access
 
@@ -577,19 +580,9 @@ async def breakdown_task(
     )
     return [redact_internal_identifiers(str(step)) for step in steps]
 
-async def get_completed_recurring_tasks(db: AsyncSession):
-    result = await db.execute(
-        select(Task).where(
-            Task.status == StatusEnum.completed,
-            Task.completed_at.isnot(None),
-            Task.recurrence.isnot(None),
-            Task.recurrence.in_(["daily", "weekly", "monthly"]),
-            Task.series_id.is_(None),
-            Task.recurrence_processed == False,
-        )
-        .with_for_update(skip_locked=True)
-    )
-    return result.scalars().all()
+# NOTE: get_completed_recurring_tasks is implemented in recurrence_service and
+# re-exported through the top import, so the Celery task module, existing
+# callers and the standalone maintenance runner share one copy.
 
 
 async def mark_task_completed(

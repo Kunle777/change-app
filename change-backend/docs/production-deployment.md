@@ -75,8 +75,15 @@ and task-event outbox delivery every minute, and memory-index recovery every
 use `RATE_LIMIT_STORAGE_URI` when set and otherwise share `REDIS_URL`, so
 multiple API processes enforce limits against the same Redis store. If Redis
 is not configured for rate limiting, the library falls back to process-local
-storage and limits are not shared across API processes. Redis should be
-monitored independently and sized for both broker and rate-limit traffic.
+storage and limits are not shared across API processes. Setting
+`RATE_LIMIT_STORAGE_URI=memory://` selects that process-local storage
+explicitly: enforcement still works, but each Uvicorn worker and each
+replica counts independently, so a multi-replica deployment must keep a
+shared Redis store for global limits. The backend test suite defaults to
+`memory://` (see `tests/conftest.py`) so tests never spend production
+Upstash commands; explicitly setting the variable overrides the default.
+Redis should be monitored independently and sized for both broker and
+rate-limit traffic.
 
 ## PostgreSQL capacity
 

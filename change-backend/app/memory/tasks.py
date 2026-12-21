@@ -51,6 +51,13 @@ def _publish_index_job(source_type: str, source_id: uuid.UUID, user_id: uuid.UUI
     return True
 
 
+# Fire-and-forget publish tasks are retained here until done: the event
+# loop holds only a weak reference, so an unreferenced task could be
+# garbage-collected before the broker publish runs. The periodic sweep
+# still recovers anything this fast path misses.
+_PENDING_PUBLISHES: set[asyncio.Task] = set()
+
+
 def enqueue_memory_source_index(
     *,
     source_type: str,
@@ -69,7 +76,9 @@ def enqueue_memory_source_index(
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return _publish_index_job(source_type, source_id, user_id)
-    loop.create_task(
+    task = loop.create_task(
         asyncio.to_thread(_publish_index_job, source_type, source_id, user_id)
     )
+    _PENDING_PUBLISHES.add(task)
+    task.add_done_callback(_PENDING_PUBLISHES.discard)
     return True

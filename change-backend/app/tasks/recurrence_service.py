@@ -144,6 +144,71 @@ async def generate_recurring_task_occurrences(
     return created_count
 
 
+async def get_completed_recurring_tasks(db: AsyncSession):
+    """Legacy (pre-series) completed recurring tasks awaiting their next occurrence."""
+    result = await db.execute(
+        select(Task).where(
+            Task.status == StatusEnum.completed,
+            Task.completed_at.isnot(None),
+            Task.recurrence.isnot(None),
+            Task.recurrence.in_(["daily", "weekly", "monthly"]),
+            Task.series_id.is_(None),
+            Task.recurrence_processed == False,
+        )
+        .with_for_update(skip_locked=True)
+    )
+    return result.scalars().all()
+
+
+async def run_recurring_maintenance(
+    db: AsyncSession,
+    *,
+    horizon_days: int = 30,
+) -> dict[str, int]:
+    """Generate due recurring occurrences (series + legacy); single implementation.
+
+    Shared by the Celery Beat job and the standalone maintenance runner so
+    both paths execute identical logic. Each phase commits independently:
+    the series window first, then the legacy chain.
+    """
+    # New recurring tasks are generated ahead in a bounded, idempotent window.
+    created_series = await generate_recurring_task_occurrences(db, horizon_days=horizon_days)
+
+    # Preserve older recurrence rows created before task_series existed.
+    legacy_tasks = await get_completed_recurring_tasks(db)
+    for task in legacy_tasks:
+        base = task.due_date or task.completed_at
+        if base.tzinfo is None:
+            base = base.replace(tzinfo=timezone.utc)
+        if task.recurrence == "daily":
+            next_due = base + relativedelta(days=1)
+            next_reminder = task.reminder_time + relativedelta(days=1) if task.reminder_time else None
+        elif task.recurrence == "weekly":
+            next_due = base + relativedelta(weeks=1)
+            next_reminder = task.reminder_time + relativedelta(weeks=1) if task.reminder_time else None
+        else:
+            next_due = base + relativedelta(months=1)
+            next_reminder = task.reminder_time + relativedelta(months=1) if task.reminder_time else None
+        next_task = Task(
+            user_id=task.user_id,
+            title=task.title,
+            description=task.description,
+            priority=task.priority,
+            status=StatusEnum.pending,
+            recurrence=task.recurrence,
+            due_date=next_due,
+            due_date_is_all_day=task.due_date_is_all_day,
+            reminder_time=next_reminder,
+            calendar_sync=task.calendar_sync,
+        )
+        db.add(next_task)
+        await db.flush()
+        await log_task_event(db, user_id=task.user_id, task_id=next_task.id, event_type=TaskEventType.CREATED)
+        task.recurrence_processed = True
+    await db.commit()
+    return {"created_series": created_series, "created_legacy": len(legacy_tasks)}
+
+
 async def stop_task_series(db: AsyncSession, task_id, user_id) -> bool:
     task_result = await db.execute(
         select(Task).where(Task.id == task_id, Task.user_id == user_id)

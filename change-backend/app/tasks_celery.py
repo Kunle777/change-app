@@ -1,19 +1,11 @@
 import asyncio
 import logging
-from datetime import datetime, timezone
-from dateutil.relativedelta import relativedelta
 from celery_app import celery_app
 from app.celery_database import maintenance_db_session
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.tasks.models import Task, StatusEnum, TaskEventType
-from app.tasks.service import (
-    get_completed_recurring_tasks,
-    record_overdue_task_events as record_overdue_events,
-)
+from app.tasks.service import record_overdue_task_events as record_overdue_events
 from app.tasks.task_event_service import deliver_task_event_outbox
-from app.tasks.recurrence_service import generate_recurring_task_occurrences
-from app.tasks.task_event_service import log_task_event
-from sqlalchemy import select
+from app.tasks.recurrence_service import run_recurring_maintenance
 
 logger = logging.getLogger(__name__)
 
@@ -47,41 +39,8 @@ def deliver_task_event_outbox_job():
 
 
 async def _spawn_recurring_async(db: AsyncSession):
-    # New recurring tasks are generated ahead in a bounded, idempotent window.
-    await generate_recurring_task_occurrences(db, horizon_days=30)
-
-    # Preserve older recurrence rows created before task_series existed.
-    legacy_tasks = await get_completed_recurring_tasks(db)
-    for task in legacy_tasks:
-        base = task.due_date or task.completed_at
-        if base.tzinfo is None:
-            base = base.replace(tzinfo=timezone.utc)
-        if task.recurrence == "daily":
-            next_due = base + relativedelta(days=1)
-            next_reminder = task.reminder_time + relativedelta(days=1) if task.reminder_time else None
-        elif task.recurrence == "weekly":
-            next_due = base + relativedelta(weeks=1)
-            next_reminder = task.reminder_time + relativedelta(weeks=1) if task.reminder_time else None
-        else:
-            next_due = base + relativedelta(months=1)
-            next_reminder = task.reminder_time + relativedelta(months=1) if task.reminder_time else None
-        next_task = Task(
-            user_id=task.user_id,
-            title=task.title,
-            description=task.description,
-            priority=task.priority,
-            status=StatusEnum.pending,
-            recurrence=task.recurrence,
-            due_date=next_due,
-            due_date_is_all_day=task.due_date_is_all_day,
-            reminder_time=next_reminder,
-            calendar_sync=task.calendar_sync,
-        )
-        db.add(next_task)
-        await db.flush()
-        await log_task_event(db, user_id=task.user_id, task_id=next_task.id, event_type=TaskEventType.CREATED)
-        task.recurrence_processed = True
-    await db.commit()
+    # Single implementation shared with the standalone maintenance runner.
+    await run_recurring_maintenance(db, horizon_days=30)
 
 
 async def _spawn_recurring_tasks_async():

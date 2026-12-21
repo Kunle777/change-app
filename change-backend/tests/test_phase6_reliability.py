@@ -293,6 +293,73 @@ class RateLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("wait a moment", body["message"])
         self.assertEqual(response.headers["X-Request-ID"], "req-9")
 
+    def test_suite_limiter_uses_memory_storage(self):
+        # The tests/conftest.py default keeps the suite off production
+        # Redis. MemoryStorage still enforces limits; it only scopes them
+        # per process.
+        from app.users.security import limiter
+
+        self.assertEqual(type(limiter._storage).__name__, "MemoryStorage")
+
+    def test_conftest_default_is_overridable(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        conftest = Path(__file__).resolve().parent / "conftest.py"
+        probe = (
+            "import os, runpy; runpy.run_path(r'%s'); "
+            "print(os.environ.get('RATE_LIMIT_STORAGE_URI'))"
+            % conftest.as_posix()
+        )
+
+        def resolve(extra_env):
+            environment = os.environ.copy()
+            environment.pop("RATE_LIMIT_STORAGE_URI", None)
+            environment.update(extra_env)
+            result = subprocess.run(
+                [sys.executable, "-c", probe],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                cwd=Path(__file__).resolve().parents[1],
+                env=environment,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+            return result.stdout.strip().splitlines()[-1]
+
+        self.assertEqual(resolve({}), "memory://")
+        self.assertEqual(
+            resolve({"RATE_LIMIT_STORAGE_URI": "redis://explicit:6379/0"}),
+            "redis://explicit:6379/0",
+        )
+
+    def test_health_db_enforces_limit_with_memory_storage(self):
+        from fastapi.testclient import TestClient
+
+        import main
+        from app.database import get_db
+        from app.users.dependencies import get_current_user
+
+        main.app.dependency_overrides[get_current_user] = lambda: object()
+        main.app.dependency_overrides[get_db] = lambda: AsyncMock()
+        self.addCleanup(
+            main.app.dependency_overrides.pop, get_current_user, None
+        )
+        self.addCleanup(main.app.dependency_overrides.pop, get_db, None)
+        client = TestClient(main.app, raise_server_exceptions=False)
+        # /health/db allows 30/minute per client; other tests may have spent
+        # part of the shared window, so loop until the limit trips.
+        limited = None
+        for _ in range(45):
+            response = client.get("/health/db")
+            if response.status_code == 429:
+                limited = response
+                break
+            self.assertEqual(response.status_code, 200)
+        self.assertIsNotNone(limited, "expected the memory limiter to trip")
+        self.assertEqual(limited.json()["code"], "rate_limited")
+
 
 class TimeoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_gemini_client_sets_request_timeout(self):

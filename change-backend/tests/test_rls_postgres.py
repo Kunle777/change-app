@@ -2,10 +2,24 @@
 
 Run against a DISPOSABLE test database migrated to the current head
 (including the RLS policy migration). Never point this at production
-or shared data:
+or shared data.
 
-    RLS_TEST_DATABASE_URL=postgresql://.../elvyn_rls_test \\
-        python -m pytest tests/test_rls_postgres.py -q -p no:cacheprovider
+The suite MUST connect as a restricted (NOBYPASSRLS, non-owner) role:
+superusers and table owners bypass RLS, which would make every
+isolation assertion pass vacuously. Set up the role once per database:
+
+    docker exec elvyn-pg-test psql -U postgres -d elvyn_rls_test -c "
+      CREATE ROLE elvyn_rls_test WITH LOGIN NOSUPERUSER NOBYPASSRLS
+        PASSWORD 'elvyn_test_pw';
+      GRANT CONNECT ON DATABASE elvyn_rls_test TO elvyn_rls_test;
+      GRANT USAGE ON SCHEMA public TO elvyn_rls_test;
+      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public
+        TO elvyn_rls_test;
+      GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public
+        TO elvyn_rls_test;"
+
+    $env:RLS_TEST_DATABASE_URL = 'postgresql://elvyn_rls_test:elvyn_test_pw@127.0.0.1:5433/elvyn_rls_test'
+    python -m pytest tests/test_rls_postgres.py -m postgres_integration -q -p no:cacheprovider
 
 The database name must contain "test" or every test fails closed.
 """
@@ -81,7 +95,10 @@ class RLSEnforcementTests(unittest.IsolatedAsyncioTestCase):
             await _as_job(conn, "app.memory.tasks.sweep_memory_index_job")
             for user_id in (self.user_a, self.user_b):
                 await conn.execute(
-                    text("INSERT INTO users (id) VALUES (:id)"),
+                    text(
+                        "INSERT INTO users (id, dnd_bypass_enabled) "
+                        "VALUES (:id, false)"
+                    ),
                     {"id": user_id},
                 )
             await conn.execute(
@@ -256,7 +273,11 @@ class RLSEnforcementTests(unittest.IsolatedAsyncioTestCase):
         async with engine.begin() as conn:
             await _as_job(conn, "app.memory.tasks.sweep_memory_index_job")
             await conn.execute(
-                text("INSERT INTO users (id) VALUES (:id)"), {"id": victim}
+                text(
+                    "INSERT INTO users (id, dnd_bypass_enabled) "
+                    "VALUES (:id, false)"
+                ),
+                {"id": victim},
             )
             await conn.execute(
                 text(
@@ -324,6 +345,10 @@ class RLSEnforcementTests(unittest.IsolatedAsyncioTestCase):
                         user_id=self.user_a,
                     )
                 self.assertEqual(indexed, 1)
+                # index_source commits, which clears the transaction-local
+                # RLS stamp (production sessions re-stamp via RLSAwareSession;
+                # this plain session must re-stamp explicitly).
+                await _as_user(db, self.user_a)
                 await db.execute(
                     text("UPDATE users SET ai_processing_enabled = false WHERE id = :u"),
                     {"u": self.user_a},

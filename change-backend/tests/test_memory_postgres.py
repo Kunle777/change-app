@@ -1,3 +1,23 @@
+"""PostgreSQL-backed memory tests (pgvector, RLS, triggers).
+
+Local setup (disposable database only, never production):
+
+    docker run -d --name elvyn-pg-test -e POSTGRES_PASSWORD=elvyn_test_pw `
+        -p 5433:5432 pgvector/pgvector:pg17
+    docker exec elvyn-pg-test psql -U postgres `
+        -c "CREATE DATABASE elvyn_memory_test;"
+    docker exec elvyn-pg-test psql -U postgres -d elvyn_memory_test `
+        -c "CREATE SCHEMA IF NOT EXISTS auth; CREATE TABLE IF NOT EXISTS auth.users(id uuid PRIMARY KEY);"
+    $env:SUPABASE_DB_URL = 'postgresql://postgres:elvyn_test_pw@127.0.0.1:5433/elvyn_memory_test'
+    alembic upgrade head   # from change-backend; verify the 127.0.0.1 target first
+    $env:MEMORY_TEST_DATABASE_URL = 'postgresql://postgres:elvyn_test_pw@127.0.0.1:5433/elvyn_memory_test'
+    python -m pytest tests/test_memory_postgres.py -m postgres_integration -q -p no:cacheprovider
+
+The auth.users stub satisfies one Supabase-only FK migration; the FK itself
+is absent at head, matching production drift. The database name must
+contain "test" or every test fails closed.
+"""
+
 import asyncio
 import os
 import unittest
@@ -58,8 +78,9 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await _as_user(conn, self.user_id)
             await conn.execute(
                 text(
-                    "INSERT INTO users (id, personal_memory_enabled, ai_processing_enabled) "
-                    "VALUES (:id, true, true)"
+                    "INSERT INTO users (id, personal_memory_enabled, "
+                    "ai_processing_enabled, dnd_bypass_enabled) "
+                    "VALUES (:id, true, true, false)"
                 ),
                 {"id": self.user_id},
             )
@@ -347,7 +368,7 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         attempted = []
 
-        async def fail_indexing(*, source_type, source_id, user_id):
+        async def fail_indexing(db, *, source_type, source_id, user_id):
             attempted.append(source_id)
             raise RuntimeError("synthetic embedding failure")
 
@@ -365,6 +386,212 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first_result["failed"], 1)
         self.assertEqual(second_result["failed"], 1)
         self.assertEqual(attempted, source_ids)
+
+    async def test_redis_outage_recovery_end_to_end(self):
+        """Scenario 5: a Brain Dump saved while Redis publication fails is
+        stored unindexed, recovered exactly once by the sweep, retrievable
+        in AI chat, and purged when personal memory is disabled."""
+        from redis.exceptions import ResponseError
+
+        from app.braindump.schemas import BrainDumpCreate
+        from app.braindump.service import (
+            create_brain_dump,
+            get_brain_dumps_for_user,
+        )
+        from app.db_context import RLSAwareSession, maintenance_job
+        from app.memory import indexer
+        from app.memory import retrieval as retrieval_module
+        from app.memory import tasks as memory_tasks
+        from app.memory.policy import set_personal_memory
+        from app.memory.retrieval import retrieve_memories
+
+        content = (
+            "The lighthouse keeper rows out every dawn to check the harbor lines."
+        )
+
+        # 1. Save while Redis publication fails with the December quota error.
+        outage = ResponseError(
+            "max requests limit exceeded. Limit: 500000, Usage: 500000."
+        )
+        with patch.object(
+            memory_tasks.index_memory_source_job, "delay", side_effect=outage
+        ) as mock_delay:
+            async with self.sessions() as db:
+                await _as_user(db, self.user_id)
+                dump = await create_brain_dump(
+                    db,
+                    BrainDumpCreate(content=content, source="text"),
+                    self.user_id,
+                )
+            # The enqueue runs on a fire-and-forget thread; wait for it to
+            # fail under the mock (bounded; exits on first publish attempt).
+            for _ in range(200):
+                if mock_delay.called:
+                    break
+                await asyncio.sleep(0.05)
+            self.assertTrue(mock_delay.called)
+        self.source_id = dump.id
+
+        # 2. The Brain Dump remains stored.
+        async with self.sessions() as db:
+            await _as_user(db, self.user_id)
+            dumps = await get_brain_dumps_for_user(db, self.user_id)
+        self.assertEqual([d.id for d in dumps], [dump.id])
+
+        # 3. It is initially absent from the memory index.
+        self.assertEqual(await self.memory_rows(), [])
+
+        # 4-5. Background processing restored: run the sweep exactly as the
+        # Beat job does (maintenance session + job stamp).
+        async def run_sweep():
+            calls = []
+
+            async def fake_embed(contents, *, task_type):
+                self.assertEqual(task_type, "RETRIEVAL_DOCUMENT")
+                calls.append(list(contents))
+                return [EMBEDDING for _ in contents]
+
+            sessions = async_sessionmaker(
+                self.engine, expire_on_commit=False, class_=RLSAwareSession
+            )
+            with patch.object(indexer, "embed_texts", side_effect=fake_embed):
+                async with sessions() as db:
+                    async with maintenance_job(
+                        db, "app.memory.tasks.sweep_memory_index_job"
+                    ):
+                        stats = await indexer.sweep_memory_index(db)
+            return stats, calls
+
+        stats, calls = await run_sweep()
+        self.assertEqual(stats["indexed"], 1)
+        self.assertEqual(stats["failed"], 0)
+        self.assertEqual(calls, [[content]])
+
+        # 6. Indexed exactly once, with its attempt recorded; a second sweep
+        # embeds nothing and creates no duplicates.
+        rows = await self.memory_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["content"], content)
+        self.assertEqual(rows[0]["embedding_dim"], 768)
+        async with self.engine.begin() as conn:
+            await _as_user(conn, self.user_id)
+            attempt = (
+                await conn.execute(
+                    text(
+                        "SELECT attempts, last_error FROM memory_index_attempts "
+                        "WHERE user_id = :u AND source_id = :s"
+                    ),
+                    {"u": self.user_id, "s": self.source_id},
+                )
+            ).mappings().first()
+        self.assertEqual(attempt["attempts"], 1)
+        self.assertIsNone(attempt["last_error"])
+        stats2, calls2 = await run_sweep()
+        self.assertEqual(stats2["indexed"], 0)
+        self.assertEqual(calls2, [])
+        self.assertEqual(len(await self.memory_rows()), 1)
+
+        # 7. AI chat retrieves it through the exact chat-path function.
+        async def fake_query_embed(contents, *, task_type):
+            self.assertEqual(task_type, "RETRIEVAL_QUERY")
+            return [EMBEDDING for _ in contents]
+
+        with patch.object(
+            retrieval_module, "embed_texts", side_effect=fake_query_embed
+        ):
+            async with self.sessions() as db:
+                await _as_user(db, self.user_id)
+                result = await retrieve_memories(
+                    db,
+                    user_id=self.user_id,
+                    question="What did I capture about the lighthouse keeper?",
+                    intent="recall",
+                )
+        self.assertEqual(result.state, "found")
+        self.assertEqual(result.mode, "vector")
+        self.assertEqual(
+            [(m.source_type, m.source_id) for m in result.memories],
+            [("brain_dump", str(dump.id))],
+        )
+
+        # 8. Disabling personal memory purges derived chunks, keeps the source.
+        # NOTE: the users_purge_memory_on_memory_disable trigger purges on
+        # the flag UPDATE, so by the time the app-level DELETE runs there is
+        # nothing left for it to count (purged reports 0). End state is the
+        # contract: chunks gone, source kept.
+        async with self.sessions() as db:
+            await _as_user(db, self.user_id)
+            outcome = await set_personal_memory(db, self.user_id, False)
+        self.assertFalse(outcome["enabled"])
+        self.assertEqual(await self.memory_rows(), [])
+        async with self.sessions() as db:
+            await _as_user(db, self.user_id)
+            dumps = await get_brain_dumps_for_user(db, self.user_id)
+        self.assertEqual([d.id for d in dumps], [dump.id])
+
+    async def test_runner_lock_skip_and_sequential_idempotency(self):
+        """Runner skips while the sweep lock is held elsewhere; two
+        sequential runs embed once and never duplicate chunks.
+
+        NOTE: overlapping runner *tasks* in one loop deadlock on this
+        Windows dev box (two fresh asyncpg engines + dispose in a single
+        Proactor loop), so true overlap is modelled the way production
+        sees it: the lock held on a separate connection while the runner
+        runs. Production runners are separate cron processes.
+        """
+        import app.database
+        from sqlalchemy import text
+        from sqlalchemy.engine import make_url
+
+        from app.memory import indexer
+        from app.memory.sweep_runner import LOCK_ID, run_sweep_once
+
+        # Fail closed: the runner resolves its database from the already
+        # imported app engine binding, so prove it is the local test DB
+        # (these suites must run per-file; never against shared data).
+        bound = make_url(app.database.DATABASE_URL)
+        self.assertIn("test", (bound.database or "").lower())
+        self.assertIn(bound.host, {"127.0.0.1", "localhost"})
+
+        await self.add_brain_dump("Runner lock source")
+        embed_calls = []
+
+        async def counting_embedding(contents, *, task_type):
+            embed_calls.append(list(contents))
+            return [EMBEDDING for _ in contents]
+
+        with (
+            patch.object(indexer, "embed_texts", side_effect=counting_embedding),
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
+        ):
+            # Lock held on a separate connection: the runner must skip
+            # without embedding anything.
+            async with self.sessions() as db:
+                await db.execute(
+                    text("SELECT pg_advisory_lock(:id)"), {"id": LOCK_ID}
+                )
+                try:
+                    skipped = await asyncio.wait_for(
+                        run_sweep_once(limit=50), timeout=60
+                    )
+                finally:
+                    await db.execute(
+                        text("SELECT pg_advisory_unlock(:id)"), {"id": LOCK_ID}
+                    )
+            self.assertEqual(skipped["status"], "skipped_locked")
+            self.assertEqual(embed_calls, [])
+
+            first = await asyncio.wait_for(run_sweep_once(limit=50), timeout=120)
+            self.assertEqual(first["status"], "ok")
+            self.assertEqual(first["indexed"], 1)
+
+            second = await asyncio.wait_for(run_sweep_once(limit=50), timeout=120)
+            self.assertEqual(second["status"], "ok")
+            self.assertEqual(second["indexed"], 0)
+
+        self.assertEqual(len(embed_calls), 1)
+        rows = await self.memory_rows()
+        self.assertEqual(len(rows), 1)
 
 
 if __name__ == "__main__":

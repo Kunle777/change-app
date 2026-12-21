@@ -92,5 +92,62 @@ class DatabaseUrlTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class DotenvBootstrapTests(unittest.TestCase):
+    def _resolve_model(self, prelude, extra_env=None):
+        backend_dir = Path(__file__).resolve().parents[1]
+        environment = os.environ.copy()
+        # Scrub model vars (any casing): the child must resolve from its
+        # own dotenv loading, not from this already-bootstrapped process.
+        for key in [
+            k
+            for k in environment
+            if k.lower() in {"embedding_model", "gemini_embedding_model"}
+        ]:
+            environment.pop(key)
+        environment.update(extra_env or {})
+        environment["DATABASE_URL"] = (
+            "postgresql+asyncpg://test:test@127.0.0.1:5432/change_app_test"
+        )
+        environment["PYTHONPATH"] = str(backend_dir)
+        probe = (
+            f"{prelude}import app.memory.config as config; "
+            "print(config.EMBEDDING_MODEL)"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            cwd=backend_dir,
+            env=environment,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        return result.stdout.strip().splitlines()[-1]
+
+    def test_embedding_model_ignores_import_order(self):
+        """Config-first and database-first imports must resolve the same
+        model. A default bound before dotenv loads would mark every chunk
+        stale-model and re-embed the whole index on every run."""
+        config_first = self._resolve_model("")
+        database_first = self._resolve_model("import app.database; ")
+        self.assertEqual(config_first, database_first)
+
+    def test_explicit_embedding_model_wins_over_gemini_var(self):
+        model = self._resolve_model(
+            "",
+            {
+                "EMBEDDING_MODEL": "probe-primary-model",
+                "GEMINI_EMBEDDING_MODEL": "probe-fallback-model",
+            },
+        )
+        self.assertEqual(model, "probe-primary-model")
+
+    def test_gemini_var_used_when_primary_absent(self):
+        model = self._resolve_model(
+            "", {"GEMINI_EMBEDDING_MODEL": "probe-fallback-model"}
+        )
+        self.assertEqual(model, "probe-fallback-model")
+
+
 if __name__ == "__main__":
     unittest.main()
