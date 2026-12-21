@@ -27,6 +27,15 @@ celery_app.conf.update(
     timezone="Africa/Lagos",
     enable_utc=True,
     broker_connection_retry_on_startup=True,
+    # Nothing reads task results (no AsyncResult/.get() anywhere; outbox
+    # and memory-attempt state live in Postgres), so skip result-backend
+    # writes entirely. Saves ~1-2 Redis commands per task lifecycle.
+    task_ignore_result=True,
+    # No Flower, inspect, control, or revoke usage exists, so the
+    # remote-control pidbox subscription (and its connection + health
+    # checks) is pure overhead. Disabling loses celery inspect/control
+    # against running workers; task execution is unaffected.
+    worker_enable_remote_control=False,
 )
 
 if _USE_TLS:
