@@ -288,8 +288,23 @@ def _safe_model_response(
     return value
 
 
+def _error_response(outcome: dict) -> str:
+    copy = tool_executor.ERROR_COPY.get(outcome.get("error_code"))
+    if copy is None:
+        return (
+            "I couldn't safely make that task change. Please check the task and requested "
+            "date or time, then try again."
+        )
+    message, default_retryable = copy
+    if outcome.get("retryable", default_retryable):
+        return message + tool_executor.ERROR_RETRY_HINT
+    return message
+
+
 def _action_response(outcome: dict) -> str:
     status = outcome.get("status")
+    if status == "error":
+        return _error_response(outcome)
     if status == "awaiting_confirmation":
         return (
             f"I haven't changed anything yet. "
@@ -347,10 +362,6 @@ def _action_response(outcome: dict) -> str:
         "expired": "That confirmation expired. Ask me to prepare the task change again.",
         "stale": "That task changed after the proposal. Ask me to prepare a fresh change.",
         "not_found": "I couldn't find an open task matching that name in your tasks.",
-        "error": (
-            "I couldn't safely make that task change. Please check the task and requested "
-            "date or time, then try again."
-        ),
     }.get(status, "I couldn't safely complete that task action. Please try again.")
 
 
@@ -1634,17 +1645,7 @@ async def _handle_chat_inner(
                 final_message = _action_response(outcome)
             else:
                 status = outcome.get("status")
-                if status in {"created", "updated", "cancelled", "completed"}:
-                    final_message = _action_response(outcome)
-                elif status == "error" and outcome.get("reason", "").startswith(
-                    "update_task requires"
-                ):
-                    final_message = (
-                        "What date and time, priority, or reminder "
-                        "should I use for that task?"
-                    )
-                else:
-                    final_message = _action_response(outcome)
+                final_message = _action_response(outcome)
     except Exception as error:
         await db.rollback()
         failure = classify_ai_failure(error)

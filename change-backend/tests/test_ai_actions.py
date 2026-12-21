@@ -199,7 +199,15 @@ class AIActionTests(unittest.IsolatedAsyncioTestCase):
                 db, SimpleNamespace(id=uuid.uuid4()), pending.id
             )
 
-        self.assertEqual(result, {"status": "error", "retryable": True})
+        self.assertEqual(
+            result,
+            {
+                "status": "error",
+                "error_code": "backend_unavailable",
+                "reason": "verification failed",
+                "retryable": True,
+            },
+        )
         self.assertEqual(pending.status, "pending")
         db.rollback.assert_awaited_once()
         db.commit.assert_not_awaited()

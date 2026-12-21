@@ -176,6 +176,36 @@ class GeminiTtsGenerationTests(unittest.IsolatedAsyncioTestCase):
                 await gemini.generate_tts_audio("Synthetic sample.", "english")
         self.assertEqual(raised.exception.status_code, 503)
 
+    async def test_tts_styles_carry_no_vocal_expression_direction(self):
+        """Remediation §7B: reported laughter cannot come from the TTS style."""
+        seen = {}
+        for mode in ("english", "pidgin", "follow-me"):
+            audio = wav_bytes()
+            client = FakeHttpClient(FakeResponse({
+                "steps": [{
+                    "type": "model_output",
+                    "content": [{"type": "audio", "data": base64.b64encode(audio).decode()}],
+                }],
+            }))
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "server-only-test-key"}), patch.object(
+                gemini.httpx, "AsyncClient", return_value=client
+            ):
+                await gemini.generate_tts_audio("Synthetic sample.", mode)
+            await gemini.close_tts_http_client()
+            _, _, body = client.request
+            style = body["input"][0]["content"][0]["annotations"][0]["style"]
+            for token in ("laugh", "giggle", "chuckle", "sigh", "whisper", "cry", "shout"):
+                self.assertNotIn(token, style.lower())
+            seen[mode] = style
+        self.assertEqual(
+            seen,
+            {
+                "english": "Speak clearly and warmly in English.",
+                "pidgin": "Preserve Nigerian Pidgin phrasing when it appears in the text.",
+                "follow-me": "Match the language and dialect used in the text.",
+            },
+        )
+
     async def test_provider_timeout_is_classified(self):
         client = FakeHttpClient(error=gemini.httpx.TimeoutException("timed out"))
         with patch.dict(os.environ, {"GEMINI_API_KEY": "server-only-test-key"}), patch.object(

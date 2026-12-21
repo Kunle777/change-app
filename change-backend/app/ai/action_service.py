@@ -15,6 +15,7 @@ from app.ai.safe_text import redact_internal_identifiers
 from app.ai.tool_executor import (
     AUTO_EXECUTE_TOOLS,
     CONFIRMATION_REQUIRED_TOOLS,
+    ERROR_COPY,
     execute_tool,
     find_tasks_by_name,
     validate_confirmation_tool,
@@ -134,7 +135,7 @@ async def handle_tool_call(
     It is set whenever untrusted context was supplied to the model.
     """
     if not eligible or tool_name not in AUTO_EXECUTE_TOOLS | CONFIRMATION_REQUIRED_TOOLS:
-        return {"status": "error", "reason": "Action is not available for this request"}
+        return {"status": "error", "error_code": "not_permitted", "reason": "Action is not available for this request"}
 
     if tool_name in CONFIRMATION_REQUIRED_TOOLS or (
         force_confirmation and tool_name in AUTO_EXECUTE_TOOLS
@@ -148,7 +149,11 @@ async def handle_tool_call(
                 request_message=request_message,
             )
         except ValueError as error:
-            return {"status": "error", "reason": str(error)}
+            return {
+                "status": "error",
+                "error_code": getattr(error, "code", "invalid_request"),
+                "reason": str(error),
+            }
         if isinstance(validated, dict):
             if validated.get("status") == "ambiguous":
                 return await _stage_selection(
@@ -209,7 +214,11 @@ async def handle_tool_call(
             db, user, tool_name, arguments, request_message=request_message
         )
     except ValueError as error:
-        return {"status": "error", "reason": str(error)}
+        return {
+            "status": "error",
+            "error_code": getattr(error, "code", "invalid_request"),
+            "reason": str(error),
+        }
     return outcome
 
 
@@ -275,7 +284,11 @@ async def _stage_selection(
                 request_message=request_message,
             )
         except ValueError as error:
-            return {"status": "error", "reason": str(error)}
+            return {
+                "status": "error",
+                "error_code": getattr(error, "code", "invalid_request"),
+                "reason": str(error),
+            }
         if isinstance(validated, dict):
             return validated
         safe_arguments, summary = validated
@@ -386,12 +399,12 @@ async def confirm_pending_action(
     )
     pending = result.scalar_one_or_none()
     if pending is None:
-        return {"status": "error", "reason": "No matching pending action"}
+        return {"status": "error", "error_code": "not_permitted", "reason": "No matching pending action"}
 
     if pending.status != PendingActionStatus.PENDING.value:
         if pending.outcome:
             return {"status": pending.outcome.get("status", "error"), "already_resolved": True}
-        return {"status": "error", "reason": "This action is no longer available"}
+        return {"status": "error", "error_code": "not_permitted", "reason": "This action is no longer available"}
 
     if datetime.now(timezone.utc) >= pending.expires_at:
         await expire_pending_action(db, pending)
@@ -404,6 +417,7 @@ async def confirm_pending_action(
         # replying with a number. Keep it pending so the choice stays open.
         return {
             "status": "error",
+            "error_code": "select_task",
             "reason": "Reply with the number of the task you mean.",
             "retryable": True,
         }
@@ -414,7 +428,15 @@ async def confirm_pending_action(
         )
         if outcome.get("status") == "error":
             await db.rollback()
-            return {"status": "error", "retryable": True}
+            code = outcome.get("error_code", "backend_unavailable")
+            return {
+                "status": "error",
+                "error_code": code,
+                "reason": outcome.get("reason", ""),
+                "retryable": outcome.get(
+                    "retryable", ERROR_COPY.get(code, ("", True))[1]
+                ),
+            }
         if outcome.get("status") == "stale":
             pending.status = PendingActionStatus.STALE.value
             pending.outcome = {"status": PendingActionStatus.STALE.value}
@@ -467,7 +489,7 @@ async def reject_pending_action(
     )
     pending = result.scalar_one_or_none()
     if pending is None:
-        return {"status": "error", "reason": "No matching pending action"}
+        return {"status": "error", "error_code": "not_permitted", "reason": "No matching pending action"}
 
     if datetime.now(timezone.utc) >= pending.expires_at:
         pending.status = PendingActionStatus.EXPIRED.value

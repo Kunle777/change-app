@@ -10,8 +10,9 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import get_db
+from app.database import engine, get_db
 from app.request_metrics import RequestMetricsMiddleware
+from app.schema_guard import verify_schema_compatible
 from app.users.dependencies import get_current_user
 from app.users.models import User
 from app.braindump.routers import router as braindump_router
@@ -54,6 +55,13 @@ class RequestMetricsFastAPI(FastAPI):
 
 app = RequestMetricsFastAPI(**_docs_kwargs())
 app.router.add_event_handler("shutdown", close_tts_http_client)
+
+
+async def _verify_schema_on_startup() -> None:
+    await verify_schema_compatible(engine)
+
+
+app.router.add_event_handler("startup", _verify_schema_on_startup)
 
 # Native mobile clients are unaffected by CORS. Browser callers are limited to
 # local Expo web development plus any production web origins supplied via

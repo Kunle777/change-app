@@ -16,13 +16,74 @@ CONFIRMATION_REQUIRED_TOOLS = {"update_task", "delete_task", "complete_task"}
 SUPPORTED_TOOLS = AUTO_EXECUTE_TOOLS | CONFIRMATION_REQUIRED_TOOLS
 
 
+class ActionValidationError(ValueError):
+    """Validation failure with a stable user-facing error code.
+
+    The message is written for the model and the logs; chat text comes from
+    the code table in service._ERROR_COPY, so internal details (model
+    behavior, argument names, identifiers) never reach the user.
+    """
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+# Safe error taxonomy (§6): stable codes from the action layer render in
+# service._action_response as (message, retryable). Unknown or missing codes
+# keep the generic fallback, so a new producer can never leak its internal
+# reason into chat.
+ERROR_COPY = {
+    "invalid_deadline": (
+        "I couldn't pin down that deadline. Please say the date and time plainly, "
+        "like December 15 at 9 PM.",
+        False,
+    ),
+    "invalid_reminder": (
+        "I couldn't pin down that reminder time. Please say when I should remind you.",
+        False,
+    ),
+    "reminder_after_deadline": (
+        "That reminder would fire after the deadline. Please pick a reminder time before it.",
+        False,
+    ),
+    "ambiguous_datetime": (
+        "I'm not sure which date and time you mean. Please say the calendar date as well.",
+        False,
+    ),
+    "missing_detail": (
+        "What date and time, priority, or reminder should I use for that task?",
+        False,
+    ),
+    "not_permitted": (
+        "I couldn't find that task in your tasks.",
+        False,
+    ),
+    "invalid_request": (
+        "I couldn't make sense of that task change. Please rephrase it.",
+        False,
+    ),
+    "select_task": (
+        "Reply with the number of the task you mean.",
+        True,
+    ),
+    "backend_unavailable": (
+        "Something went wrong on my side saving that change.",
+        True,
+    ),
+}
+ERROR_RETRY_HINT = " Please try again."
+
+
 def _parse_task_id(raw: object) -> uuid.UUID:
     try:
         if not isinstance(raw, str):
             raise ValueError
         return uuid.UUID(raw)
     except (TypeError, ValueError, AttributeError) as error:
-        raise ValueError("Model supplied a task_id that isn't a valid UUID") from error
+        raise ActionValidationError(
+            "invalid_request", "Model supplied a task_id that isn't a valid UUID"
+        ) from error
 
 
 def _user_timezone(user: User) -> ZoneInfo:
@@ -64,7 +125,9 @@ def _parse_due_date(raw: object, user: User) -> datetime | None:
     if raw is None:
         return None
     if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("due_date must be an ISO 8601 date or date-time")
+        raise ActionValidationError(
+            "invalid_deadline", "due_date must be an ISO 8601 date or date-time"
+        )
 
     value = raw.strip()
     zone = _user_timezone(user)
@@ -77,7 +140,9 @@ def _parse_due_date(raw: object, user: User) -> datetime | None:
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=zone)
     except ValueError as error:
-        raise ValueError("due_date must be a valid ISO 8601 date or date-time") from error
+        raise ActionValidationError(
+            "invalid_deadline", "due_date must be a valid ISO 8601 date or date-time"
+        ) from error
     return parsed.astimezone(timezone.utc)
 
 
@@ -89,20 +154,28 @@ def _parse_reminder_time(
     if raw is None:
         return None
     if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("reminder_time must be an ISO 8601 date-time")
+        raise ActionValidationError(
+            "invalid_reminder", "reminder_time must be an ISO 8601 date-time"
+        )
     value = raw.strip()
     if len(value) == 10:
-        raise ValueError("reminder_time needs a specific time, not just a date")
+        raise ActionValidationError(
+            "invalid_reminder", "reminder_time needs a specific time, not just a date"
+        )
     zone = _user_timezone(user)
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=zone)
     except ValueError as error:
-        raise ValueError("reminder_time must be a valid ISO 8601 date-time") from error
+        raise ActionValidationError(
+            "invalid_reminder", "reminder_time must be a valid ISO 8601 date-time"
+        ) from error
     result = parsed.astimezone(timezone.utc)
     if due_date is not None and result > due_date:
-        raise ValueError("reminder_time cannot be after the deadline")
+        raise ActionValidationError(
+            "reminder_after_deadline", "reminder_time cannot be after the deadline"
+        )
     return result
 
 
@@ -194,7 +267,9 @@ async def _resolve_task(
             None,
         )
     if not isinstance(task_name, str) or not task_name.strip():
-        raise ValueError("Please identify the task by its name")
+        raise ActionValidationError(
+            "missing_detail", "Please identify the task by its name"
+        )
     matches = await find_tasks_by_name(
         db, user.id, task_name, open_only=open_only, for_update=for_update
     )
@@ -263,7 +338,9 @@ def _clock_mentions(message: str) -> list[tuple[int, int, bool]]:
             minute = int(found.group(2) or 0)
             meridiem = found.group(3).lower().replace(".", "")
             if not 1 <= hour <= 12 or minute > 59:
-                raise ValueError("The requested time is invalid")
+                raise ActionValidationError(
+                    "invalid_deadline", "The requested time is invalid"
+                )
             mentions.append(
                 ((hour % 12) + (12 if meridiem == "pm" else 0), minute, in_remind)
             )
@@ -284,8 +361,9 @@ def _validate_requested_clock(raw: object, user: User, message: str | None) -> N
     mentions = _clock_mentions(message)
     if not mentions:
         if isinstance(raw, str) and len(raw.strip()) > 10:
-            raise ValueError(
-                "No specific time was requested; use a date-only deadline instead"
+            raise ActionValidationError(
+                "invalid_deadline",
+                "No specific time was requested; use a date-only deadline instead",
             )
         return
     # The deadline matches a non-reminder mention when one exists; a message
@@ -297,7 +375,10 @@ def _validate_requested_clock(raw: object, user: User, message: str | None) -> N
     parsed = _parse_due_date(raw, user)
     local = parsed.astimezone(_user_timezone(user)) if parsed is not None else None
     if local is None or (local.hour, local.minute) not in pool:
-        raise ValueError("The proposed date-time does not preserve the time you requested")
+        raise ActionValidationError(
+            "invalid_deadline",
+            "The proposed date-time does not preserve the time you requested",
+        )
 
 
 def _validate_reminder_matches_request(
@@ -316,7 +397,10 @@ def _validate_reminder_matches_request(
         return
     local = reminder.astimezone(_user_timezone(user))
     if (local.hour, local.minute) not in targets:
-        raise ValueError("The proposed reminder does not match the time you requested")
+        raise ActionValidationError(
+            "invalid_reminder",
+            "The proposed reminder does not match the time you requested",
+        )
 
 
 _DATE_CUE = re.compile(
@@ -345,11 +429,20 @@ def _validate_requested_date(raw: object, message: str | None) -> None:
     has_clock = bool(_CLOCK_CUE.search(message))
     has_due_date = raw is not None
     if has_due_date and not has_date:
-        raise ValueError("A calendar date was not specified for this task change")
+        raise ActionValidationError(
+            "ambiguous_datetime",
+            "A calendar date was not specified for this task change",
+        )
     if has_clock and not has_date:
-        raise ValueError("Please specify the calendar date as well as the time")
+        raise ActionValidationError(
+            "ambiguous_datetime",
+            "Please specify the calendar date as well as the time",
+        )
     if has_date and not has_due_date:
-        raise ValueError("The requested calendar date is missing from the proposed task change")
+        raise ActionValidationError(
+            "ambiguous_datetime",
+            "The requested calendar date is missing from the proposed task change",
+        )
 
 
 def _task_is_modifiable(task) -> bool:
@@ -365,19 +458,27 @@ def _parse_priority(raw: object, *, default: str | None = None) -> PriorityEnum 
     if raw is None:
         return None
     if not isinstance(raw, str):
-        raise ValueError("priority must be low, medium, or high")
+        raise ActionValidationError(
+            "invalid_request", "priority must be low, medium, or high"
+        )
     try:
         return PriorityEnum[raw.lower()]
     except KeyError as error:
-        raise ValueError("priority must be low, medium, or high") from error
+        raise ActionValidationError(
+            "invalid_request", "priority must be low, medium, or high"
+        ) from error
 
 
 def _check_argument_keys(arguments: dict, allowed: set[str]) -> None:
     if not isinstance(arguments, dict):
-        raise ValueError("Tool arguments must be an object")
+        raise ActionValidationError(
+            "invalid_request", "Tool arguments must be an object"
+        )
     unexpected = set(arguments) - allowed
     if unexpected:
-        raise ValueError(f"Unexpected tool argument: {sorted(unexpected)[0]}")
+        raise ActionValidationError(
+            "invalid_request", f"Unexpected tool argument: {sorted(unexpected)[0]}"
+        )
 
 
 def _due_date_snapshot(value: datetime | None) -> str | None:
@@ -410,7 +511,10 @@ async def validate_confirmation_tool(
             and "priority" not in arguments
             and "reminder_time" not in arguments
         ):
-            raise ValueError("update_task requires a due_date, priority, or reminder_time")
+            raise ActionValidationError(
+                "missing_detail",
+                "update_task requires a due_date, priority, or reminder_time",
+            )
         _validate_requested_date(arguments.get("due_date"), request_message)
         task, resolution = await _resolve_task(
             db, user, arguments, open_only=True, for_update=is_pending
@@ -446,13 +550,17 @@ async def validate_confirmation_tool(
             )
             due_date = _parse_due_date(arguments["due_date"], user)
             if due_date is None:
-                raise ValueError("due_date cannot be empty")
+                raise ActionValidationError(
+                    "invalid_deadline", "due_date cannot be empty"
+                )
             parsed_due_date = due_date
             normalized["due_date"] = due_date.isoformat()
             if is_pending:
                 all_day = arguments.get("due_date_is_all_day")
                 if not isinstance(all_day, bool):
-                    raise ValueError("The pending deadline format is invalid")
+                    raise ActionValidationError(
+                        "invalid_deadline", "The pending deadline format is invalid"
+                    )
                 normalized["due_date_is_all_day"] = all_day
             else:
                 normalized["due_date_is_all_day"] = (
@@ -467,7 +575,9 @@ async def validate_confirmation_tool(
         if "priority" in arguments:
             priority = _parse_priority(arguments["priority"])
             if priority is None:
-                raise ValueError("priority cannot be empty")
+                raise ActionValidationError(
+                    "missing_detail", "priority cannot be empty"
+                )
             normalized["priority"] = priority.name
             summary_parts.append(f"set its priority to {priority.name}")
         if "reminder_time" in arguments:
@@ -480,7 +590,9 @@ async def validate_confirmation_tool(
                 arguments["reminder_time"], user, bound
             )
             if model_reminder is None:
-                raise ValueError("reminder_time cannot be empty")
+                raise ActionValidationError(
+                    "invalid_reminder", "reminder_time cannot be empty"
+                )
             if is_pending:
                 reminder, reminder_note = model_reminder, None
             else:
@@ -614,7 +726,9 @@ async def validate_confirmation_tool(
         )
         title = arguments.get("title")
         if not isinstance(title, str) or not title.strip() or len(title.strip()) > 300:
-            raise ValueError("title must contain between 1 and 300 characters")
+            raise ActionValidationError(
+                "missing_detail", "title must contain between 1 and 300 characters"
+            )
         normalized: dict = {"title": title.strip()}
         summary = f'Add task "{title.strip()}"'
         _validate_requested_clock(
@@ -665,7 +779,7 @@ async def validate_confirmation_tool(
         normalized["priority"] = priority.name
         return normalized, summary + "?"
 
-    return {"status": "error", "reason": f"Unknown tool: {tool_name}"}
+    return {"status": "error", "error_code": "invalid_request", "reason": f"Unknown tool: {tool_name}"}
 
 
 async def execute_tool(
@@ -687,7 +801,9 @@ async def execute_tool(
         )
         title = arguments.get("title")
         if not isinstance(title, str) or not title.strip() or len(title.strip()) > 300:
-            raise ValueError("title must contain between 1 and 300 characters")
+            raise ActionValidationError(
+                "missing_detail", "title must contain between 1 and 300 characters"
+            )
         _validate_requested_clock(arguments.get("due_date"), user, request_message)
         _validate_requested_date(arguments.get("due_date"), request_message)
         due_date = _parse_due_date(arguments.get("due_date"), user)
@@ -761,7 +877,7 @@ async def execute_tool(
         task_id = _parse_task_id(safe_arguments["task_id"])
         task = await task_service.get_task_by_id(db, task_id, user.id)
         if task is None or not _task_is_modifiable(task):
-            return {"status": "error", "reason": "Task not found or not yours"}
+            return {"status": "error", "error_code": "not_permitted", "reason": "Task not found or not yours"}
         task_data = TaskUpdate(
             **{
                 key: value
@@ -773,24 +889,24 @@ async def execute_tool(
             db, task_id=task.id, user_id=user.id, task_data=task_data, commit=False
         )
         if updated is None:
-            return {"status": "error", "reason": "Task not found or not yours"}
+            return {"status": "error", "error_code": "not_permitted", "reason": "Task not found or not yours"}
         await db.refresh(updated)
         if (
             "due_date" in safe_arguments
             and _due_date_snapshot(updated.due_date)
             != _due_date_snapshot(datetime.fromisoformat(safe_arguments["due_date"]))
         ):
-            return {"status": "error", "reason": "The updated deadline could not be verified"}
+            return {"status": "error", "error_code": "backend_unavailable", "reason": "The updated deadline could not be verified"}
         if (
             "due_date_is_all_day" in safe_arguments
             and updated.due_date_is_all_day != safe_arguments["due_date_is_all_day"]
         ):
-            return {"status": "error", "reason": "The deadline format could not be verified"}
+            return {"status": "error", "error_code": "backend_unavailable", "reason": "The deadline format could not be verified"}
         if (
             "priority" in safe_arguments
             and updated.priority.name.lower() != safe_arguments["priority"].lower()
         ):
-            return {"status": "error", "reason": "The updated priority could not be verified"}
+            return {"status": "error", "error_code": "backend_unavailable", "reason": "The updated priority could not be verified"}
         if (
             "reminder_time" in safe_arguments
             and _due_date_snapshot(updated.reminder_time)
@@ -798,7 +914,7 @@ async def execute_tool(
                 datetime.fromisoformat(safe_arguments["reminder_time"])
             )
         ):
-            return {"status": "error", "reason": "The updated reminder could not be verified"}
+            return {"status": "error", "error_code": "backend_unavailable", "reason": "The updated reminder could not be verified"}
         updated_reminder = getattr(updated, "reminder_time", None)
         return {
             "status": "updated",
@@ -822,15 +938,15 @@ async def execute_tool(
         task_id = _parse_task_id(safe_arguments["task_id"])
         task = await task_service.get_task_by_id(db, task_id, user.id)
         if task is None:
-            return {"status": "error", "reason": "Task not found or not yours"}
+            return {"status": "error", "error_code": "not_permitted", "reason": "Task not found or not yours"}
         cancelled = await task_service.cancel_task(
             db, task_id=task.id, user_id=user.id, commit=False
         )
         if cancelled is None:
-            return {"status": "error", "reason": "Task not found or not yours"}
+            return {"status": "error", "error_code": "not_permitted", "reason": "Task not found or not yours"}
         await db.refresh(cancelled)
         if not cancelled.is_deleted:
-            return {"status": "error", "reason": "The cancellation could not be verified"}
+            return {"status": "error", "error_code": "backend_unavailable", "reason": "The cancellation could not be verified"}
         return {"status": "cancelled", "task_id": str(cancelled.id), "title": cancelled.title}
 
     if tool_name == "complete_task":
@@ -843,15 +959,15 @@ async def execute_tool(
         task_id = _parse_task_id(safe_arguments["task_id"])
         task = await task_service.get_task_by_id(db, task_id, user.id)
         if task is None or not _task_is_modifiable(task):
-            return {"status": "error", "reason": "Task not found or not yours"}
+            return {"status": "error", "error_code": "not_permitted", "reason": "Task not found or not yours"}
         completed = await task_service.mark_task_completed(
             db, task_id=task.id, user_id=user.id, commit=False
         )
         if completed is None:
-            return {"status": "error", "reason": "Task not found or not yours"}
+            return {"status": "error", "error_code": "not_permitted", "reason": "Task not found or not yours"}
         await db.refresh(completed)
         if completed.status != StatusEnum.completed or completed.completed_at is None:
-            return {"status": "error", "reason": "The completion could not be verified"}
+            return {"status": "error", "error_code": "backend_unavailable", "reason": "The completion could not be verified"}
         return {"status": "completed", "task_id": str(completed.id), "title": completed.title}
 
-    return {"status": "error", "reason": f"Unknown tool: {tool_name}"}
+    return {"status": "error", "error_code": "invalid_request", "reason": f"Unknown tool: {tool_name}"}

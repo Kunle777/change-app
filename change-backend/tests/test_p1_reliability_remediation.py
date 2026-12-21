@@ -579,7 +579,15 @@ class PendingIntegrityTests(unittest.IsolatedAsyncioTestCase):
             retried = await action_service.confirm_pending_action(
                 db, _user(), pending.id
             )
-        self.assertEqual(failed, {"status": "error", "retryable": True})
+        self.assertEqual(
+            failed,
+            {
+                "status": "error",
+                "error_code": "backend_unavailable",
+                "reason": "boom",
+                "retryable": True,
+            },
+        )
         self.assertEqual(retried["status"], "created")
         self.assertEqual(execute.await_count, 2)
 

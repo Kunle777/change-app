@@ -97,4 +97,15 @@ describe('DictationSession', () => {
     expect(settled).toEqual(['']);
     session.dispose();
   });
+
+  it('never rewrites a tasks/tax mishearing; the user edits it', () => {
+    // Remediation §7A: the transcript stays exactly as recognized, so an
+    // OS "tax" for "tasks" reaches the editable input unchanged instead of
+    // being silently "corrected" into the wrong word.
+    const { settled, session } = setup();
+    session.handleEvent({ kind: 'transcript', text: 'add milk to my tax list', isFinal: true });
+    session.handleEvent({ kind: 'ended' });
+    expect(settled).toEqual(['add milk to my tax list']);
+    session.dispose();
+  });
 });

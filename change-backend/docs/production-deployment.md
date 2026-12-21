@@ -5,6 +5,23 @@ Beat in more than one replica: duplicate schedulers will enqueue duplicate
 periodic jobs. The API and workers require the same Redis broker configuration
 and application database configuration.
 
+## Release checklist
+
+Every backend deploy must run migrations before the new code takes traffic:
+
+```text
+cd change-backend
+alembic upgrade head
+```
+
+Alembic uses `SUPABASE_DB_URL` (migration owner) exclusively; the runtime
+`DATABASE_URL` is never used for migrations. Skipping this step breaks every
+path the new columns touch at once (on 2026-12-20, task creation, task
+lists, and chat action staging all 500'd with "column does not exist"
+because `a7e4c1d9f306` had not run). The API now refuses to boot when a
+required column is missing (`app/schema_guard.py`), so a skipped migration
+fails the deploy loudly instead of serving 500s.
+
 ## API
 
 Run Uvicorn from `change-backend` with one or more API processes:
