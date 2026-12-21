@@ -20,10 +20,9 @@ runners. A second concurrent runner exits 0 with status
 session-scoped (NOT xact-scoped) because the sweep commits internally;
 it is always released in ``finally``.
 
-Ownership note: while the ``sweep-memory-index`` Beat entry still exists,
-Beat and cron may briefly overlap. Overlap is wasteful but safe
-(content-hash guard + unique upsert). Remove the Beat entry only after
-the Railway Cron service is verified operational.
+Ownership note: the ``sweep-memory-index`` Beat entry was removed with
+the cutover. This legacy module stays only until the unified runner's
+hourly operation is verified; do not deploy it.
 """
 
 import asyncio

@@ -19,8 +19,8 @@ from app.braindump.schemas import (
     SuggestedRecurrenceRule,
 )
 from app.memory.service import delete_source_chunks
-from app.memory.tasks import enqueue_memory_source_index
 from app.tasks.models import PriorityEnum, Task, TaskEventType, TaskSeries
+from app.tasks.recurrence_service import generate_recurring_task_occurrences
 from app.tasks.schemas import TaskCreate
 from app.tasks.task_event_service import log_task_event
 from app.memory.policy import lock_ai_processing_access
@@ -37,11 +37,7 @@ async def create_brain_dump(db: AsyncSession, brain_dump: BrainDumpCreate, user_
     await db.flush()
     await db.refresh(db_brain_dump)
     await db.commit()
-    enqueue_memory_source_index(
-        source_type="brain_dump",
-        source_id=db_brain_dump.id,
-        user_id=user_id,
-    )
+    # Indexing is owned by the hourly maintenance sweep; no dispatch here.
     return db_brain_dump
 
 
@@ -113,11 +109,7 @@ async def update_brain_dump(
     if updated is None:
         return None
     await db.commit()
-    enqueue_memory_source_index(
-        source_type="brain_dump",
-        source_id=updated.id,
-        user_id=user_id,
-    )
+    # Indexing is owned by the hourly maintenance sweep; no dispatch here.
     return updated
 
 
@@ -234,6 +226,7 @@ async def convert_to_task(
         return existing.scalars().all()
 
     created_tasks: list[Task] = []
+    created_series_ids: list[uuid.UUID] = []
     for suggestion in suggestions:
         title = suggestion["title"].strip()
         if not title:
@@ -295,6 +288,7 @@ async def convert_to_task(
                 )
                 db.add(series)
                 await db.flush()
+                created_series_ids.append(series.id)
                 due_date = datetime.combine(series.start_date, time.max, tzinfo=zone).astimezone(timezone.utc)
                 recurrence = series.frequency
             except (KeyError, TypeError, ValueError):
@@ -329,6 +323,12 @@ async def convert_to_task(
                 task_id=task.id,
                 event_type=TaskEventType.CREATED,
                 metadata={"source": "brain_dump", "brain_dump_id": str(dump.id)},
+            )
+        # Materialize each new series window immediately so calendar dates
+        # exist without waiting for the hourly runner; same transaction.
+        for series_id in created_series_ids:
+            await generate_recurring_task_occurrences(
+                db, only_series_id=series_id, commit=False
             )
         if created_tasks:
             # One round trip refreshes every created row (server defaults

@@ -386,45 +386,29 @@ class MaintenanceRunnerPostgresTests(unittest.IsolatedAsyncioTestCase):
         # The successful sweep committed despite the later failure.
         self.assertEqual(await self.count("memory_chunks"), 1)
 
-    async def test_redis_outage_source_recovered_by_unified_runner(self):
-        """Section 3 regression: a Brain Dump saved while Redis publication
-        fails with the December quota error is stored, then indexed exactly
-        once by the unified runner, and retrievable through chat retrieval.
+    async def test_saved_source_indexed_by_unified_runner(self):
+        """A Brain Dump is stored unindexed (saving dispatches nothing: no
+        broker exists), then indexed exactly once by the unified runner,
+        and retrievable through chat retrieval.
         """
-        from redis.exceptions import ResponseError
-
         from app.braindump.schemas import BrainDumpCreate
         from app.braindump.service import (
             create_brain_dump,
             get_brain_dumps_for_user,
         )
         from app.memory import retrieval as retrieval_module
-        from app.memory import tasks as memory_tasks
         from app.memory.retrieval import retrieve_memories
 
         content = "The harbor master logs every tide before sunrise."
 
-        # 1. Save while Redis publication fails with the quota error.
-        outage = ResponseError(
-            "max requests limit exceeded. Limit: 500000, Usage: 500000."
-        )
-        with patch.object(
-            memory_tasks.index_memory_source_job, "delay", side_effect=outage
-        ) as mock_delay:
-            async with self.sessions() as db:
-                await _as_user(db, self.user_id)
-                dump = await create_brain_dump(
-                    db,
-                    BrainDumpCreate(content=content, source="text"),
-                    self.user_id,
-                )
-            # The enqueue runs on a fire-and-forget thread; wait for it to
-            # fail under the mock (bounded; exits on first publish attempt).
-            for _ in range(200):
-                if mock_delay.called:
-                    break
-                await asyncio.sleep(0.05)
-            self.assertTrue(mock_delay.called)
+        # 1. Save: no dispatch exists anymore, so nothing can fail here.
+        async with self.sessions() as db:
+            await _as_user(db, self.user_id)
+            dump = await create_brain_dump(
+                db,
+                BrainDumpCreate(content=content, source="text"),
+                self.user_id,
+            )
 
         # 2-3. The Brain Dump remains stored but unindexed.
         async with self.sessions() as db:

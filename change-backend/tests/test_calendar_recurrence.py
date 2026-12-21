@@ -69,7 +69,12 @@ def _rule(**overrides):
 class SeriesContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_rule_creates_series_with_parent_as_first_occurrence(self):
         db = FakeSession()
-        with patch.object(service, "log_task_event", new=AsyncMock()):
+        with (
+            patch.object(service, "log_task_event", new=AsyncMock()),
+            patch.object(
+                service, "generate_recurring_task_occurrences", new=AsyncMock()
+            ) as mock_generate,
+        ):
             task = await service.create_task(
                 db,
                 TaskCreate(title="Gym", recurrence="weekly", recurrence_rule=_rule()),
@@ -78,6 +83,11 @@ class SeriesContractTests(unittest.IsolatedAsyncioTestCase):
 
         series = db.of_type(TaskSeries)
         self.assertEqual(len(series), 1)
+        # The new series window is materialized inline, scoped to this
+        # series, in the same transaction (no separate commit).
+        mock_generate.assert_awaited_once_with(
+            db, only_series_id=series[0].id, commit=False
+        )
         self.assertEqual(series[0].frequency, "weekly")
         self.assertEqual(task.series_id, series[0].id)
         self.assertEqual(task.occurrence_date, date(2026, 12, 16))
@@ -89,19 +99,30 @@ class SeriesContractTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bare_recurrence_string_creates_no_series(self):
         db = FakeSession()
-        with patch.object(service, "log_task_event", new=AsyncMock()):
+        with (
+            patch.object(service, "log_task_event", new=AsyncMock()),
+            patch.object(
+                service, "generate_recurring_task_occurrences", new=AsyncMock()
+            ) as mock_generate,
+        ):
             task = await service.create_task(
                 db, TaskCreate(title="Gym", recurrence="weekly"), uuid.uuid4()
             )
 
         self.assertEqual(db.of_type(TaskSeries), [])
+        mock_generate.assert_not_awaited()
         self.assertIsNone(task.series_id)
         self.assertIsNone(task.occurrence_date)
         self.assertEqual(task.recurrence, "weekly")
 
     async def test_calendar_sync_flows_to_task_and_series(self):
         db = FakeSession()
-        with patch.object(service, "log_task_event", new=AsyncMock()):
+        with (
+            patch.object(service, "log_task_event", new=AsyncMock()),
+            patch.object(
+                service, "generate_recurring_task_occurrences", new=AsyncMock()
+            ) as mock_generate,
+        ):
             task = await service.create_task(
                 db,
                 TaskCreate(title="Gym", recurrence_rule=_rule(), calendar_sync=True),
@@ -109,22 +130,42 @@ class SeriesContractTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertTrue(task.calendar_sync)
-        self.assertTrue(db.of_type(TaskSeries)[0].calendar_sync)
+        series = db.of_type(TaskSeries)
+        self.assertTrue(series[0].calendar_sync)
+        mock_generate.assert_awaited_once_with(
+            db, only_series_id=series[0].id, commit=False
+        )
 
     async def test_calendar_sync_defaults_to_false(self):
         db = FakeSession()
-        with patch.object(service, "log_task_event", new=AsyncMock()):
+        with (
+            patch.object(service, "log_task_event", new=AsyncMock()),
+            patch.object(
+                service, "generate_recurring_task_occurrences", new=AsyncMock()
+            ) as mock_generate,
+        ):
             task = await service.create_task(db, TaskCreate(title="Gym"), uuid.uuid4())
 
         self.assertFalse(task.calendar_sync)
+        mock_generate.assert_not_awaited()
 
     async def test_date_only_rule_invents_no_time(self):
         db = FakeSession()
         rule = _rule(local_time=None)
-        with patch.object(service, "log_task_event", new=AsyncMock()):
+        with (
+            patch.object(service, "log_task_event", new=AsyncMock()),
+            patch.object(
+                service, "generate_recurring_task_occurrences", new=AsyncMock()
+            ) as mock_generate,
+        ):
             task = await service.create_task(
                 db, TaskCreate(title="Gym", recurrence_rule=rule), uuid.uuid4()
             )
+
+        series = db.of_type(TaskSeries)
+        mock_generate.assert_awaited_once_with(
+            db, only_series_id=series[0].id, commit=False
+        )
 
         self.assertTrue(task.due_date_is_all_day)
         self.assertIsNone(task.reminder_time)

@@ -11,11 +11,11 @@ from app.db_context import RLSAwareSession, maintenance_job
 @asynccontextmanager
 async def celery_db_session() -> AsyncIterator[AsyncSession]:
     """
-    Async session for Celery tasks.
+    Async session for out-of-request background work (historic name).
 
     Creates a fresh engine and connection per invocation using NullPool so that
     asyncpg connections are never reused across the separate event loops that
-    asyncio.run() creates and closes for each task execution.
+    asyncio.run() creates and closes for each execution.
 
     The existing FastAPI engine (app/database.py) is not affected.
     """

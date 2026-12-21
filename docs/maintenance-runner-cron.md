@@ -37,33 +37,33 @@ and the run exits nonzero if any operation failed.
 
 ## Remaining Redis dependencies (block Redis retirement)
 
-This runner itself needs no Redis, but Redis cannot be retired yet:
-
-- The memory fast path (`enqueue_memory_source_index` →
-  `index_memory_source_job.delay()`) still publishes to the Celery broker.
-  Publish failures are caught, logged, and recovered by the sweep, but the
-  broker must stay up for the fast path to work. Removing `.delay()` is
-  future work and is intentionally not part of this commit.
-- API rate limiting follows `RATE_LIMIT_STORAGE_URI` → `REDIS_URL` →
-  in-process memory. Until the API sets `memory://` (or equivalent), it
-  shares the Redis store.
-- Beat and Worker need the broker until the cutover sequence below is
-  complete.
+This runner itself needs no Redis, and no code publishes to or consumes
+from the broker anymore. The only remaining `REDIS_URL` consumer is API
+rate limiting, which follows `RATE_LIMIT_STORAGE_URI` → `REDIS_URL` →
+in-process memory. Until the API sets `memory://`, it shares the Redis
+store; deleting the resource before then breaks the limiter.
 
 ## Cutover sequence (do not skip steps)
 
-1. Deploy the backend commit containing the runner (no behaviour change yet:
-   Beat still owns all four schedules).
-2. Create the Railway Cron service with the settings above.
-3. Watch two or three cron ticks and confirm the JSON lines (see below).
-   Temporary overlap with Beat is wasteful but safe (content-hash guards,
-   unique upserts, `SKIP LOCKED`, per-deadline overdue dedupe).
-4. Only after cron is verified operational, remove the four corresponding
-   entries from the Beat schedule in `change-backend/celery_app.py` and
-   redeploy. Do not stop Worker/Beat, delete Redis queues, or change
-   production variables until then.
-5. Confirm the next cron ticks still report `ok` and background work continues
-   (memory indexing, recurring generation, overdue events, outbox delivery).
+Code-side steps are complete; operator steps remain:
+
+1. ~~Deploy the backend commit containing the runner~~ — done.
+2. ~~Create the Railway Cron service with the settings above~~ — done.
+3. ~~Watch cron ticks and confirm the JSON lines (see below)~~ — done
+   (seven successful production executions, all operations `ok`).
+4. ~~Remove the Beat schedule and Celery tasks from code~~ — done in
+   this change, together with the `.delay()` fast path and the Celery
+   requirements. Deploy ordering matters (see below).
+5. Confirm the next cron ticks still report `ok` and background work
+   continues (memory indexing, recurring generation, overdue events,
+   outbox delivery).
+
+Deploy ordering for this change: set `RATE_LIMIT_STORAGE_URI=memory://`
+on the API service first (without it, the API cannot start once the
+redis package is gone), then stop the Worker and Beat services (cron
+already owns all schedules, so nothing is lost), then deploy. Reversing
+the order crash-loops Worker/Beat (their `celery` entry points no
+longer exist) or, worse, the API (limiter with no Redis client).
 6. Deploy exactly one Cron service: this unified runner, hourly. Do not
    also deploy the legacy standalone RAG sweep runner (`app.memory.sweep_runner`)
    as a second schedule — its sweep is included here. Delete the standalone

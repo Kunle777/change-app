@@ -387,12 +387,10 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second_result["failed"], 1)
         self.assertEqual(attempted, source_ids)
 
-    async def test_redis_outage_recovery_end_to_end(self):
-        """Scenario 5: a Brain Dump saved while Redis publication fails is
-        stored unindexed, recovered exactly once by the sweep, retrievable
+    async def test_saved_source_recovered_end_to_end(self):
+        """A Brain Dump is stored unindexed (saving dispatches nothing: no
+        broker exists), recovered exactly once by the sweep, retrievable
         in AI chat, and purged when personal memory is disabled."""
-        from redis.exceptions import ResponseError
-
         from app.braindump.schemas import BrainDumpCreate
         from app.braindump.service import (
             create_brain_dump,
@@ -401,7 +399,6 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         from app.db_context import RLSAwareSession, maintenance_job
         from app.memory import indexer
         from app.memory import retrieval as retrieval_module
-        from app.memory import tasks as memory_tasks
         from app.memory.policy import set_personal_memory
         from app.memory.retrieval import retrieve_memories
 
@@ -409,27 +406,14 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "The lighthouse keeper rows out every dawn to check the harbor lines."
         )
 
-        # 1. Save while Redis publication fails with the December quota error.
-        outage = ResponseError(
-            "max requests limit exceeded. Limit: 500000, Usage: 500000."
-        )
-        with patch.object(
-            memory_tasks.index_memory_source_job, "delay", side_effect=outage
-        ) as mock_delay:
-            async with self.sessions() as db:
-                await _as_user(db, self.user_id)
-                dump = await create_brain_dump(
-                    db,
-                    BrainDumpCreate(content=content, source="text"),
-                    self.user_id,
-                )
-            # The enqueue runs on a fire-and-forget thread; wait for it to
-            # fail under the mock (bounded; exits on first publish attempt).
-            for _ in range(200):
-                if mock_delay.called:
-                    break
-                await asyncio.sleep(0.05)
-            self.assertTrue(mock_delay.called)
+        # 1. Save: no dispatch exists anymore, so nothing can fail here.
+        async with self.sessions() as db:
+            await _as_user(db, self.user_id)
+            dump = await create_brain_dump(
+                db,
+                BrainDumpCreate(content=content, source="text"),
+                self.user_id,
+            )
         self.source_id = dump.id
 
         # 2. The Brain Dump remains stored.
@@ -441,8 +425,8 @@ class MemoryPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         # 3. It is initially absent from the memory index.
         self.assertEqual(await self.memory_rows(), [])
 
-        # 4-5. Background processing restored: run the sweep exactly as the
-        # Beat job does (maintenance session + job stamp).
+        # 4-5. The hourly runner's sweep picks it up: run the sweep exactly
+        # as the runner does (maintenance session + job stamp).
         async def run_sweep():
             calls = []
 

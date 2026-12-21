@@ -23,6 +23,7 @@ from app.ai.safe_text import redact_internal_identifiers
 from dateutil.relativedelta import relativedelta
 from app.tasks.task_event_service import log_task_event
 from app.tasks.recurrence_service import (
+    generate_recurring_task_occurrences,
     get_completed_recurring_tasks,
     stop_task_series,
 )
@@ -159,6 +160,13 @@ async def create_task(
         task_id=db_task.id,
         event_type=TaskEventType.CREATED,
     )
+    if series is not None:
+        # Materialize the window immediately so calendar dates exist
+        # without waiting for the hourly runner; same transaction, so a
+        # failure rolls the series back with its occurrences.
+        await generate_recurring_task_occurrences(
+            db, only_series_id=series.id, commit=False
+        )
     if commit:
         await db.flush()
         await db.refresh(db_task)
@@ -581,8 +589,8 @@ async def breakdown_task(
     return [redact_internal_identifiers(str(step)) for step in steps]
 
 # NOTE: get_completed_recurring_tasks is implemented in recurrence_service and
-# re-exported through the top import, so the Celery task module, existing
-# callers and the standalone maintenance runner share one copy.
+# re-exported through the top import, so existing callers and the
+# maintenance runner share one copy.
 
 
 async def mark_task_completed(

@@ -33,9 +33,9 @@ because the operations commit internally; it is always released in
 the two can overlap during the transition (overlap is wasteful but
 safe: content-hash guards, unique upserts and SKIP LOCKED).
 
-Ownership note: the Beat schedule entries still exist during the
-transition. Remove them only after a real Railway Cron execution of
-this runner is verified.
+Ownership note: this runner owns all four schedules. The Celery Beat
+entries were removed with the cutover; the Worker/Beat services remain
+until the operator stops them.
 """
 
 import asyncio

@@ -1068,8 +1068,6 @@ class AIActionTests(unittest.IsolatedAsyncioTestCase):
         ) as assemble, patch.object(
             ai_service.gemini, "generate_chat_response_with_tools",
             return_value={"text": "Nice weather.", "tool_call": None},
-        ), patch.object(
-            ai_service, "enqueue_memory_source_index", new=Mock()
         ):
             result = await ai_service.handle_chat(
                 db, user, "How is the weather?", conversation_id=conversation.id
@@ -1111,8 +1109,6 @@ class AIActionTests(unittest.IsolatedAsyncioTestCase):
         ) as assemble, patch.object(
             ai_service.gemini, "generate_chat_response_with_tools",
             return_value={"text": "Great.", "tool_call": None},
-        ), patch.object(
-            ai_service, "enqueue_memory_source_index", new=Mock()
         ):
             result = await ai_service.handle_chat(
                 db, user, "Yes", conversation_id=conversation.id
@@ -1156,8 +1152,6 @@ class AIActionTests(unittest.IsolatedAsyncioTestCase):
         ) as assemble, patch.object(
             ai_service.gemini, "generate_chat_response_with_tools",
             return_value={"text": "hello there", "tool_call": None},
-        ), patch.object(
-            ai_service, "enqueue_memory_source_index", new=Mock()
         ):
             result = await ai_service.handle_chat(
                 db, user, "hello", conversation_id=conversation.id
@@ -1441,8 +1435,6 @@ class TextActionRecoveryTests(unittest.IsolatedAsyncioTestCase):
             return_value={"text": model_text, "tool_call": None},
         ), patch.object(
             action_service, "handle_tool_call", new=AsyncMock(return_value=staged)
-        ), patch.object(
-            ai_service, "enqueue_memory_source_index", new=Mock()
         ):
             result = await ai_service.handle_chat(
                 db, user, "I need to read on C Sharp for December 13, 2026 at 4 PM",
@@ -1471,9 +1463,7 @@ class TextActionRecoveryTests(unittest.IsolatedAsyncioTestCase):
             return_value={"text": '```json\n{"task_name": "X",\n```', "tool_call": None},
         ), patch.object(
             action_service, "handle_tool_call", new=AsyncMock()
-        ) as handle, patch.object(
-            ai_service, "enqueue_memory_source_index", new=Mock()
-        ):
+        ) as handle:
             result = await ai_service.handle_chat(
                 db, user, "Move something", conversation_id=conversation.id
             )

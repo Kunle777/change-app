@@ -32,7 +32,8 @@ USER_CONTEXT_KEY = "app.current_user_id"
 MAINTENANCE_CONTEXT_KEY = "app.maintenance_job"
 
 # The only cross-user jobs the RLS policies recognise. These names must
-# match the Celery task names and the maintenance policy allowlist.
+# match the maintenance policy allowlist exactly; the historic dotted
+# paths are kept stable for that reason.
 MAINTENANCE_JOBS = frozenset(
     {
         "app.tasks_celery.check_reminders",

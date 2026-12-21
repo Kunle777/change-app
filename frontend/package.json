@@ -18,6 +18,7 @@
     "@supabase/supabase-js": "^2.110.7",
     "axios": "^1.18.1",
     "expo": "~57.0.6",
+    "expo-asset": "~57.0.22",
     "expo-audio": "~57.0.5",
     "expo-auth-session": "~57.0.12",
     "expo-calendar": "~57.0.1",

@@ -290,8 +290,6 @@ class PendingFirstChatTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(
                 ai_service.gemini, "generate_chat_response_with_tools",
                 return_value={"text": "Here is your plan.", "tool_call": None},
-            ), patch.object(
-                ai_service, "enqueue_memory_source_index", new=Mock()
             ):
                 result = await ai_service.handle_chat(
                     db, user, "What should I do today?",
@@ -345,8 +343,6 @@ class PendingFirstChatTests(unittest.IsolatedAsyncioTestCase):
                         },
                     },
                 },
-            ), patch.object(
-                ai_service, "enqueue_memory_source_index", new=Mock()
             ):
                 result = await ai_service.handle_chat(
                     db, user, "Move it to Friday at 5pm",
@@ -380,8 +376,6 @@ class PendingFirstChatTests(unittest.IsolatedAsyncioTestCase):
                     "text": "My capabilities change from time to time.",
                     "tool_call": None,
                 },
-            ), patch.object(
-                ai_service, "enqueue_memory_source_index", new=Mock()
             ):
                 result = await ai_service.handle_chat(
                     db, user, "Yes", conversation_id=uuid.uuid4()

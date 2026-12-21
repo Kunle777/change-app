@@ -17,8 +17,8 @@ export class ProviderTtsService implements TextToSpeechService {
   readonly providerName = 'provider-independent';
 
   private readonly services: Record<TtsProvider, TextToSpeechService>;
-  private selectedProvider: TtsProvider = 'device';
-  private activeProvider: TtsProvider = 'device';
+  private selectedProvider: TtsProvider = 'gemini';
+  private activeProvider: TtsProvider = 'gemini';
   private request = 0;
   private stateListeners = new Set<(state: TtsPlaybackState) => void>();
   private errorListeners = new Set<(message: string) => void>();

@@ -334,6 +334,100 @@ describe('GeminiTtsService', () => {
     expect(createAudioPlayer).not.toHaveBeenCalled();
   });
 
+  it('ignores a superseded utterance that finishes after the next reply starts', async () => {
+    type PlayerDouble = {
+      listener: StatusListener | null;
+      addListener: jest.Mock;
+      play: jest.Mock;
+      pause: jest.Mock;
+      release: jest.Mock;
+    };
+    const makePlayer = (): PlayerDouble => {
+      const double: PlayerDouble = {
+        listener: null,
+        addListener: jest.fn((_event: string, listener: StatusListener) => {
+          double.listener = listener;
+          return { remove: jest.fn() };
+        }),
+        play: jest.fn(),
+        pause: jest.fn(),
+        release: jest.fn(),
+      };
+      return double;
+    };
+    const firstPlayer = makePlayer();
+    const secondPlayer = makePlayer();
+    // A fetch Response body can only be read once, so each utterance
+    // needs its own Response object.
+    fetchSpy.mockImplementation(() => Promise.resolve(new Response(JSON.stringify({
+      audio_base64: 'd2F2',
+      model: 'gemini-3.8-flash-lite-tts',
+      voice: 'Kore',
+      locale: 'en (requested)',
+      duration_ms: 100,
+    }), { status: 200 })));
+    (createAudioPlayer as jest.Mock)
+      .mockReset()
+      .mockReturnValueOnce(firstPlayer)
+      .mockReturnValue(secondPlayer);
+    firstPlayer.play.mockImplementation(() => {
+      // The first reply starts playing but never finishes on its own.
+      firstPlayer.listener?.({ playing: true, didJustFinish: false, error: null });
+    });
+    secondPlayer.play.mockImplementation(() => {
+      secondPlayer.listener?.({ playing: true, didJustFinish: false, error: null });
+      secondPlayer.listener?.({ playing: false, didJustFinish: true, error: null });
+    });
+
+    const service = new GeminiTtsService();
+    const states: string[] = [];
+    service.onState((state) => states.push(state));
+    const firstSpeaking = new Promise<void>((resolve) => {
+      const off = service.onState((state) => {
+        if (state === 'speaking') {
+          off();
+          resolve();
+        }
+      });
+    });
+    const completed = new Promise<void>((resolve) => {
+      const off = service.onState((state) => {
+        if (state === 'idle') {
+          off();
+          resolve();
+        }
+      });
+    });
+
+    service.speak('First reply.');
+    await firstSpeaking;
+    const firstMetrics = service.getLastPlaybackMetrics();
+
+    service.speak('Second reply.');
+    await completed;
+
+    const secondMetrics = service.getLastPlaybackMetrics();
+    expect(secondMetrics).toMatchObject({
+      provider: 'gemini',
+      modelOrVoice: 'gemini-3.8-flash-lite-tts / Kore',
+      error: null,
+    });
+    expect(secondMetrics).not.toBe(firstMetrics);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // The first reply's player finally reports an error — after being
+    // superseded. It must release its own player without touching the
+    // second reply's metrics or surfacing a stale failure.
+    firstPlayer.listener?.({ playing: false, didJustFinish: false, error: 'connection reset' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(service.getLastPlaybackMetrics()).toBe(secondMetrics);
+    expect(service.getLastPlaybackMetrics()).toMatchObject({ error: null });
+    expect(states).not.toContain('error');
+    expect(firstPlayer.release).toHaveBeenCalled();
+    expect(secondPlayer.release).toHaveBeenCalled();
+  });
+
   it('aborts an in-flight backend request when playback is cancelled', async () => {
     let requestSignal: AbortSignal | undefined;
     fetchSpy.mockImplementation((_url, init) => {

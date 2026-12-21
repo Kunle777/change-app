@@ -1,3 +1,4 @@
+import uuid
 from calendar import monthrange
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -79,11 +80,21 @@ async def generate_recurring_task_occurrences(
     *,
     horizon_days: int = 30,
     today: date | None = None,
+    only_series_id: uuid.UUID | None = None,
+    commit: bool = True,
 ) -> int:
-    """Create missing occurrences inside a bounded window; safe under retried workers."""
+    """Create missing occurrences inside a bounded window; safe under retried workers.
+
+    only_series_id scopes generation to one series (used inline at series
+    creation); commit=False leaves the transaction to the caller so a
+    failure rolls the series back with its occurrences.
+    """
+    series_filter = TaskSeries.is_active.is_(True)
+    if only_series_id is not None:
+        series_filter = series_filter & (TaskSeries.id == only_series_id)
     series_result = await db.execute(
         select(TaskSeries)
-        .where(TaskSeries.is_active.is_(True))
+        .where(series_filter)
         .order_by(TaskSeries.created_at)
         .with_for_update(skip_locked=True)
     )
@@ -140,7 +151,8 @@ async def generate_recurring_task_occurrences(
         if series.occurrence_limit is not None and series.generated_count >= series.occurrence_limit:
             series.is_active = False
 
-    await db.commit()
+    if commit:
+        await db.commit()
     return created_count
 
 
@@ -167,8 +179,7 @@ async def run_recurring_maintenance(
 ) -> dict[str, int]:
     """Generate due recurring occurrences (series + legacy); single implementation.
 
-    Shared by the Celery Beat job and the standalone maintenance runner so
-    both paths execute identical logic. Each phase commits independently:
+    Executed by the maintenance runner. Each phase commits independently:
     the series window first, then the legacy chain.
     """
     # New recurring tasks are generated ahead in a bounded, idempotent window.

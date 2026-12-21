@@ -27,26 +27,6 @@ class MemorySourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_indexable_user_message("Please remember I work nights."))
         self.assertFalse(is_indexable_user_message("Thanks"))
 
-    def test_memory_celery_jobs_are_registered_and_scheduled(self):
-        from celery_app import celery_app
-        from app.memory.tasks import index_memory_source_job, sweep_memory_index_job
-
-        self.assertIsNotNone(
-            celery_app.tasks.get(index_memory_source_job.name)
-        )
-        self.assertIsNotNone(
-            celery_app.tasks.get(sweep_memory_index_job.name)
-        )
-        self.assertEqual(
-            celery_app.conf.beat_schedule["sweep-memory-index"]["task"],
-            "app.memory.tasks.sweep_memory_index_job",
-        )
-
-    def test_celery_results_expire(self):
-        from celery_app import celery_app
-
-        self.assertEqual(celery_app.conf.result_expires, 3600)
-
     async def test_consent_recheck_qualifies_its_row_lock(self):
         # PostgreSQL rejects a bare FOR SHARE on the nullable side of an
         # outer join; the lock must name the users table explicitly.

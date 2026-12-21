@@ -72,11 +72,14 @@ export async function getTtsProvider(): Promise<TtsProvider> {
   try {
     const raw = await AsyncStorage.getItem(TTS_PROVIDER_KEY);
     const parsed: unknown = raw === null ? null : JSON.parse(raw);
+    // Gemini (Kore) is the default: new installs and missing/corrupt
+    // preferences speak with Gemini. An explicit 'device' choice is
+    // preserved; switching back to device is always user-initiated.
     return typeof parsed === 'string' && TTS_PROVIDERS.includes(parsed as TtsProvider)
       ? (parsed as TtsProvider)
-      : 'device';
+      : 'gemini';
   } catch {
-    return 'device';
+    return 'gemini';
   }
 }
 

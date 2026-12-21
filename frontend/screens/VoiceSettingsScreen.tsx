@@ -65,7 +65,7 @@ export default function VoiceSettingsScreen({ navigation }: Props) {
   const [autoSpeak, setAutoSpeakValue] = useState(true);
   const [samplePlaying, setSamplePlaying] = useState(false);
   const [sampleProvider, setSampleProvider] = useState<TtsProvider | null>(null);
-  const [provider, setProvider] = useState<TtsProvider>('device');
+  const [provider, setProvider] = useState<TtsProvider>('gemini');
   const [providerSaving, setProviderSaving] = useState(false);
   const [reports, setReports] = useState<Partial<Record<TtsProvider, TtsSampleReport>>>({});
   const [timingSummary, setTimingSummary] = useState('No auto-speak timing recorded yet.');

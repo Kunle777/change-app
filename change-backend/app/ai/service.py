@@ -28,9 +28,7 @@ from app.ai import action_service, tool_executor
 from app.ai.intent_router import is_action_request
 from app.ai.errors import AIRequestError, classify_ai_failure
 from app.ai.safe_text import redact_internal_identifiers
-from app.memory.sources import CONVERSATION_SOURCE, is_indexable_user_message
 from app.memory.policy import lock_ai_processing_access
-from app.memory.tasks import enqueue_memory_source_index
 from app.users.models import User
 
 logger = logging.getLogger(__name__)
@@ -1693,12 +1691,8 @@ async def _handle_chat_inner(
     replayed = await _commit_chat_interaction(db, user_id, idempotency_key)
     if replayed:
         return replayed
-    if status == "success" and is_indexable_user_message(message):
-        enqueue_memory_source_index(
-            source_type=CONVERSATION_SOURCE,
-            source_id=interaction.id,
-            user_id=user_id,
-        )
+    # Indexable conversations are picked up by the hourly maintenance
+    # sweep; no dispatch here.
     return ChatResponse(
         intent=intent,
         message=final_message,

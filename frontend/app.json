@@ -67,7 +67,8 @@
           "calendarPermission": "Allow Elvyn to add and update your tasks in your calendars.",
           "remindersPermission": false
         }
-      ]
+      ],
+      "expo-asset"
     ],
     "experiments": {
       "reactCompiler": true

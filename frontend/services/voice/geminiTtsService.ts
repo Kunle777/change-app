@@ -351,20 +351,30 @@ export class GeminiTtsService implements TextToSpeechService {
         if (this.player === player) this.player = null;
         player.release();
         if (this.cancelPlayback === cancel) this.cancelPlayback = null;
-        if (startedAt !== null) {
-          const playedMs = Date.now() - startedAt;
-          this.playedDurationMs += Math.min(playedMs, expectedDurationMs);
-          voiceDiagnostic('tts.gemini.player.finished', {
-            playedMs: Math.min(playedMs, expectedDurationMs),
-            expectedDurationMs,
+        // A superseded utterance must only release its own player: its
+        // duration and result belong to the previous response and must
+        // never be attributed to the utterance now in progress.
+        if (sequence === this.sequence) {
+          if (startedAt !== null) {
+            const playedMs = Date.now() - startedAt;
+            this.playedDurationMs += Math.min(playedMs, expectedDurationMs);
+            voiceDiagnostic('tts.gemini.player.finished', {
+              playedMs: Math.min(playedMs, expectedDurationMs),
+              expectedDurationMs,
+              interrupted: Boolean(error),
+            });
+          }
+          if (this.metrics) {
+            this.metrics = {
+              ...this.metrics,
+              audioDurationMs: this.playedDurationMs,
+            };
+          }
+        } else {
+          voiceDiagnostic('tts.gemini.player.stale_finish_ignored', {
+            started: startedAt !== null,
             interrupted: Boolean(error),
           });
-        }
-        if (this.metrics) {
-          this.metrics = {
-            ...this.metrics,
-            audioDurationMs: this.playedDurationMs,
-          };
         }
         if (error) reject(error);
         else resolve();

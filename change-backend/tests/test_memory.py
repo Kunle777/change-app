@@ -15,39 +15,7 @@ os.environ.setdefault(
 from app.braindump import service as braindump_service
 from app.braindump.schemas import BrainDumpUpdate
 from app.memory import embedding, service
-from app.memory import tasks as memory_tasks
 from app.memory.config import EMBEDDING_DIM
-
-
-class EnqueueSchedulingTests(unittest.IsolatedAsyncioTestCase):
-    async def test_enqueue_returns_without_publishing_inline(self):
-        with patch.object(
-            memory_tasks, "_publish_index_job", new=Mock(return_value=True)
-        ) as publish:
-            ok = memory_tasks.enqueue_memory_source_index(
-                source_type="brain_dump",
-                source_id=uuid.uuid4(),
-                user_id=uuid.uuid4(),
-            )
-            self.assertTrue(ok)
-            publish.assert_not_called()
-            for _ in range(100):
-                if publish.called:
-                    break
-                await asyncio.sleep(0.01)
-            publish.assert_called_once()
-
-    def test_enqueue_publishes_inline_without_running_loop(self):
-        with patch.object(
-            memory_tasks, "_publish_index_job", new=Mock(return_value=True)
-        ) as publish:
-            ok = memory_tasks.enqueue_memory_source_index(
-                source_type="brain_dump",
-                source_id=uuid.uuid4(),
-                user_id=uuid.uuid4(),
-            )
-            self.assertTrue(ok)
-            publish.assert_called_once()
 
 
 class MemoryEmbeddingTests(unittest.IsolatedAsyncioTestCase):
@@ -194,7 +162,7 @@ class MemoryServiceTests(unittest.IsolatedAsyncioTestCase):
         db.delete.assert_awaited_once_with(dump)
         db.commit.assert_awaited_once()
 
-    async def test_updating_brain_dump_commits_before_reindexing(self):
+    async def test_updating_brain_dump_commits_without_dispatching(self):
         user_id = uuid.uuid4()
         dump_id = uuid.uuid4()
         dump = SimpleNamespace(id=dump_id, content="old thought")
@@ -214,15 +182,11 @@ class MemoryServiceTests(unittest.IsolatedAsyncioTestCase):
             execute=AsyncMock(side_effect=fake_execute),
             commit=AsyncMock(side_effect=lambda: events.append("commit")),
         )
-        enqueue = Mock(side_effect=lambda **kwargs: events.append("enqueue"))
 
-        with (
-            patch.object(
-                braindump_service,
-                "get_brain_dump_by_id",
-                new=AsyncMock(return_value=dump),
-            ),
-            patch.object(braindump_service, "enqueue_memory_source_index", enqueue),
+        with patch.object(
+            braindump_service,
+            "get_brain_dump_by_id",
+            new=AsyncMock(return_value=dump),
         ):
             updated = await braindump_service.update_brain_dump(
                 db,
@@ -247,27 +211,21 @@ class MemoryServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("UPDATE brain_dumps", update_query)
         self.assertIn("RETURNING", update_query)
         db.commit.assert_awaited_once()
-        enqueue.assert_called_once_with(
-            source_type="brain_dump",
-            source_id=dump_id,
-            user_id=user_id,
-        )
-        self.assertEqual(events, ["delete_chunks", "update", "commit", "enqueue"])
+        # Stale chunks are deleted, the row commits, and nothing dispatches:
+        # the hourly sweep re-indexes the new content.
+        self.assertEqual(events, ["delete_chunks", "update", "commit"])
+        self.assertFalse(hasattr(braindump_service, "enqueue_memory_source_index"))
 
     async def test_updating_brain_dump_with_same_content_does_not_reindex(self):
         user_id = uuid.uuid4()
         dump_id = uuid.uuid4()
         dump = SimpleNamespace(id=dump_id, content="unchanged thought")
         db = SimpleNamespace(execute=AsyncMock(), commit=AsyncMock(), refresh=AsyncMock())
-        enqueue = Mock()
 
-        with (
-            patch.object(
-                braindump_service,
-                "get_brain_dump_by_id",
-                new=AsyncMock(return_value=dump),
-            ),
-            patch.object(braindump_service, "enqueue_memory_source_index", enqueue),
+        with patch.object(
+            braindump_service,
+            "get_brain_dump_by_id",
+            new=AsyncMock(return_value=dump),
         ):
             updated = await braindump_service.update_brain_dump(
                 db,
@@ -279,4 +237,3 @@ class MemoryServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(updated, dump)
         db.commit.assert_not_awaited()
         db.refresh.assert_not_awaited()
-        enqueue.assert_not_called()
