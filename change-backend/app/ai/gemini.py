@@ -624,7 +624,8 @@ UPDATE_TASK_TOOL = types.FunctionDeclaration(
     name="update_task",
     description=(
         "Propose changing an existing task's due date or priority. Identify it by its title "
-        "from the user's request/context; the server resolves it against that user's tasks. "
+        "from the user's request/context, or pass the user's own reference words unchanged "
+        "('it', 'that task', 'the first one') and the server resolves them. "
         "Never ask for an internal task ID. This requires confirmation."
     ),
     parameters=types.Schema(
@@ -653,7 +654,8 @@ DELETE_TASK_TOOL = types.FunctionDeclaration(
     name="delete_task",
     description=(
         "Propose cancelling a task the user no longer wants. Identify it by its title from "
-        "the user's request/context; the server resolves it against that user's tasks. "
+        "the user's request/context, or pass the user's own reference words unchanged "
+        "('it', 'that task', 'the first one') and the server resolves them. "
         "Never ask for an internal task ID. This requires confirmation."
     ),
     parameters=types.Schema(
@@ -667,7 +669,8 @@ COMPLETE_TASK_TOOL = types.FunctionDeclaration(
     name="complete_task",
     description=(
         "Propose marking a task the user has finished as completed. Identify it by its title from "
-        "the user's request/context; the server resolves it against that user's tasks. "
+        "the user's request/context, or pass the user's own reference words unchanged "
+        "('it', 'that task', 'the first one') and the server resolves them. "
         "Never ask for an internal task ID. Only call this when the user clearly states the task "
         "is done — never when they say they are almost done, still working, or might finish. "
         "This requires confirmation."

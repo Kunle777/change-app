@@ -75,7 +75,12 @@ _ACTION_SUCCESS_CLAIM = re.compile(
     r"\b(?:i (?:did|have|ve|just|already)|done|successfully|it's been|it has been)"
     r"\b.{0,50}\b(created|added|scheduled|rescheduled|moved|changed|updated|cancelled|deleted|completed|finished)\b"
     r"|\bi (?:created|added|scheduled|rescheduled|moved|changed|updated|cancelled|deleted|completed|finished)\b"
-    r"|\b(?:the task|it)\s+(?:has been|was|is)\s+"
+    # "Your task has been added" reads as a completed change exactly like
+    # "The task was added"; both must be caught when no tool executed.
+    r"|\b(?:the|your|this|that) tasks?\s+(?:has been|have been|was|were|is|are)\s+"
+    r"(?:now\s+|already\s+|just\s+)?"
+    r"(?:created|added|scheduled|rescheduled|moved|changed|updated|cancelled|deleted|completed|finished)\b"
+    r"|\bit\s+(?:has been|was|is)\s+"
     r"(?:created|added|scheduled|rescheduled|moved|changed|updated|cancelled|deleted|completed|finished)\b"
     r"|\b(?:created|added|scheduled|rescheduled|moved|changed|updated|cancelled|deleted|completed|finished)"
     r"\s+(?:the|your)\s+task\b",
@@ -286,6 +291,94 @@ def _safe_model_response(
     return value
 
 
+def action_outcome_message(outcome: dict) -> str:
+    """User-facing text for a tool outcome.
+
+    Shared by the chat path and the card-confirmation routes so both
+    narrate the same verified result.
+    """
+    return _action_response(outcome)
+
+
+async def record_card_decision(
+    db: AsyncSession,
+    user,
+    pending_id: UUID,
+    decision: str,
+    outcome: dict,
+) -> AIInteraction | None:
+    """Persist a card Confirm/Reject tap as a conversation turn.
+
+    Without this, card decisions are invisible to later chat: history
+    shows the proposal but no outcome, so a follow-up like "Did you add
+    it?" answers from a proposal-only past. The recorded response is the
+    verified outcome text, never invented.
+
+    Idempotency: a tap whose proposal already has a terminal turn
+    recorded (an earlier tap, retry, or text confirmation) records
+    nothing. Failed attempts record as non-terminal, so a later retry
+    narrates its own outcome. The pending row lock serializes concurrent
+    recorders, so double taps cannot insert twins.
+    """
+    user_id = user.id
+    pending = (
+        await db.execute(
+            select(PendingAction)
+            .where(
+                PendingAction.id == pending_id,
+                PendingAction.user_id == user_id,
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if pending is None:
+        return None
+    recorded = (
+        await db.execute(
+            select(AIInteraction).where(
+                AIInteraction.user_id == user_id,
+                AIInteraction.resolved_action_id == pending_id,
+            )
+        )
+    ).scalars().all() or []
+    for turn in recorded:
+        if getattr(turn, "resolved_action_status", None) not in (None, "pending"):
+            return None
+    retryable = outcome.get("retryable", False)
+    resolved_status = "pending" if retryable else outcome.get("status")
+    summary = sanitize_assistant_response(pending.summary or "")
+    verb = "Confirmed" if decision == "confirm" else "Rejected"
+    interaction = AIInteraction(
+        user_id=user_id,
+        conversation_id=pending.conversation_id,
+        intent="task_action_card_decision",
+        question=f"{verb}: {summary}" if summary else verb,
+        response=_action_response(outcome),
+        status=outcome.get("status", "error"),
+        tool_used=True,
+        tool_name=(
+            "confirm_pending_action"
+            if decision == "confirm"
+            else "reject_pending_action"
+        ),
+        resolved_action_id=pending_id,
+        resolved_action_status=resolved_status,
+    )
+    conversation = (
+        await db.execute(
+            select(Conversation).where(
+                Conversation.id == pending.conversation_id,
+                Conversation.user_id == user_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if conversation is not None:
+        conversation.updated_at = datetime.now(timezone.utc)
+    db.add(interaction)
+    await db.commit()
+    return interaction
+
+
 def _error_response(outcome: dict) -> str:
     copy = tool_executor.ERROR_COPY.get(outcome.get("error_code"))
     if copy is None:
@@ -323,6 +416,11 @@ def _action_response(outcome: dict) -> str:
             "I found more than one matching task and haven't changed anything "
             "yet. Reply with the number of the task you mean (for example: 2):\n"
             + "\n".join(choices)
+        )
+    if status == "needs_detail":
+        return sanitize_assistant_response(
+            outcome.get("question")
+            or "What date should I use for that?"
         )
     if status == "ambiguous":
         choices = []
@@ -513,7 +611,10 @@ def _classify_pending_reply(message: str) -> str:
 
 
 async def _applicable_pending_action(
-    db: AsyncSession, user_id: UUID, recent_turns: list
+    db: AsyncSession,
+    user_id: UUID,
+    recent_turns: list,
+    conversation_id: UUID | None = None,
 ) -> tuple[PendingAction | None, bool]:
     """Newest still-pending proposal referenced by recent turns.
 
@@ -522,6 +623,11 @@ async def _applicable_pending_action(
     reconfirmed. Returns (pending_row, latest_is_stale_proposal): the flag
     preserves the "no longer waiting" message when the newest turn points
     at a proposal that has since resolved.
+
+    When turn linkage finds nothing live, a single unexpired pending
+    proposal in this conversation is still applicable: linkage is a
+    65-turn window, but a lone open proposal is unambiguous. Two or more
+    open proposals never fall back, so "yes" can never pick between them.
     """
     refs: list = []
     for turn in reversed(recent_turns):
@@ -530,26 +636,61 @@ async def _applicable_pending_action(
             ref = getattr(turn, "resolved_action_id", None)
         if ref is not None and ref not in refs:
             refs.append(ref)
+    if refs:
+        rows = (
+            await db.execute(
+                select(PendingAction).where(
+                    PendingAction.id.in_(refs),
+                    PendingAction.user_id == user_id,
+                )
+            )
+        ).scalars().all()
+        live = {row.id: row for row in rows}
+        for ref in refs:
+            row = live.get(ref)
+            if row is not None and row.status == PendingActionStatus.PENDING.value:
+                return row, False
+    if conversation_id is not None:
+        fallback = await _lone_open_pending_action(db, user_id, conversation_id)
+        if fallback is not None:
+            return fallback, False
     if not refs:
         return None, False
-    rows = (
-        await db.execute(
-            select(PendingAction).where(
-                PendingAction.id.in_(refs),
-                PendingAction.user_id == user_id,
-            )
-        )
-    ).scalars().all()
-    live = {row.id: row for row in rows}
-    for ref in refs:
-        row = live.get(ref)
-        if row is not None and row.status == PendingActionStatus.PENDING.value:
-            return row, False
     newest = recent_turns[-1]
     newest_ref = newest.pending_action_id
     if newest_ref is None and getattr(newest, "resolved_action_status", None) == "pending":
         newest_ref = getattr(newest, "resolved_action_id", None)
     return None, newest_ref is not None
+
+
+async def _lone_open_pending_action(
+    db: AsyncSession, user_id: UUID, conversation_id: UUID
+) -> PendingAction | None:
+    """The open proposal when exactly one exists in this conversation.
+
+    Strictly scoped to the user's conversation, unexpired only, and only
+    when no second open proposal exists. Resolved, rejected, expired and
+    superseded rows never match, so the fallback cannot resurrect them.
+    """
+    rows = list(
+        (
+            await db.execute(
+                select(PendingAction)
+                .where(
+                    PendingAction.user_id == user_id,
+                    PendingAction.conversation_id == conversation_id,
+                    PendingAction.status == PendingActionStatus.PENDING.value,
+                    PendingAction.expires_at > datetime.now(timezone.utc),
+                )
+                .order_by(PendingAction.created_at.desc())
+                .limit(2)
+            )
+        ).scalars().all()
+        or []
+    )
+    if len(rows) != 1:
+        return None
+    return rows[0]
 
 
 _SELECTION_ORDINALS = {
@@ -713,6 +854,7 @@ async def _resolve_task_selection(
             original_tool,
             {**original_args, "task_id": task_id},
             request_message=stored.get("request_message"),
+            conversation_id=conversation.id,
         )
     except ValueError:
         validated = {"status": "error"}
@@ -1400,7 +1542,7 @@ async def _handle_chat_inner(
     # assembly: the newest turn is the last of the recent turns.
     recent_turns = await load_recent_turns(db, user_id, conversation.id)
     applicable_pending, latest_is_stale_proposal = await _applicable_pending_action(
-        db, user_id, recent_turns
+        db, user_id, recent_turns, conversation.id
     )
     if applicable_pending is not None and (
         applicable_pending.tool_name == action_service.SELECT_TASK_TOOL

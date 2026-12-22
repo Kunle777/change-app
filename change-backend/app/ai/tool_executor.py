@@ -3,11 +3,13 @@ import re
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from app.ai.models import AIInteraction, PendingAction
 from app.ai.task_context import find_tasks_by_name
 from app.tasks import service as task_service
-from app.tasks.models import PriorityEnum, StatusEnum
+from app.tasks.models import PriorityEnum, StatusEnum, Task
 from app.tasks.schemas import TaskCreate, TaskUpdate
 from app.users.models import User
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -249,6 +251,224 @@ def _reminder_note_suffix(note: str | None) -> str:
     return ""
 
 
+# Reference-only task mentions ("it", "that task", "the first one").
+# These carry no title words, so fuzzy matching cannot resolve them;
+# the server resolves them against conversation context and the open
+# list instead of depending on the model recalling a title.
+_PRONOUN_PHRASES = frozenset({
+    "it",
+    "that",
+    "this",
+    "that task",
+    "this task",
+    "the task",
+    "previous task",
+    "the previous task",
+})
+_ORDINAL_WORDS = {
+    "first": 1,
+    "second": 2,
+    "third": 3,
+    "fourth": 4,
+    "fifth": 5,
+}
+_ORDINAL_PHRASES = frozenset(
+    [word for word in _ORDINAL_WORDS]
+    + [f"{word} one" for word in _ORDINAL_WORDS]
+    + [f"the {word} one" for word in _ORDINAL_WORDS]
+    + ["last one", "the last one"]
+)
+_REFERENCE_NUMBER = re.compile(r"^(?:number\s+)?(\d{1,2})$")
+_REFERENCE_SCAN_TURNS = 10
+_REFERENCE_OPEN_LIMIT = 50
+
+
+def _normalized_reference(task_name: object) -> str | None:
+    """The reference phrase when task_name is ONLY a reference, else None."""
+    if not isinstance(task_name, str):
+        return None
+    phrase = " ".join(re.findall(r"[a-z0-9]+", task_name.casefold()))
+    if not phrase:
+        return None
+    if phrase in _PRONOUN_PHRASES or phrase in _ORDINAL_PHRASES:
+        return phrase
+    if _REFERENCE_NUMBER.fullmatch(phrase):
+        return phrase
+    return None
+
+
+def _candidate_display(tasks: list, user: User) -> list[dict]:
+    return [
+        {
+            "title": task.title,
+            "status": task.status.name.lower(),
+            "deadline": (
+                _format_user_datetime(
+                    task.due_date,
+                    user,
+                    date_only=bool(
+                        getattr(task, "due_date_is_all_day", False)
+                    ),
+                )
+                if task.due_date
+                else None
+            ),
+        }
+        for task in tasks[:5]
+    ]
+
+
+async def _recent_conversation_task_ids(
+    db: AsyncSession, user_id: uuid.UUID, conversation_id: uuid.UUID
+) -> list[str]:
+    """Task IDs linked from this conversation's turns, newest first.
+
+    Resolved outcomes (created/updated/completed/cancelled) and staged
+    arguments both count: a proposal, a selection answer, and an execution
+    all make their task the current referent. Selection prompts carry no
+    single task and contribute nothing.
+    """
+    turns = (
+        await db.execute(
+            select(AIInteraction)
+            .where(
+                AIInteraction.user_id == user_id,
+                AIInteraction.conversation_id == conversation_id,
+            )
+            .order_by(AIInteraction.created_at.desc(), AIInteraction.id.desc())
+            .limit(_REFERENCE_SCAN_TURNS)
+        )
+    ).scalars().all()
+    action_ids: list = []
+    for turn in turns:
+        for ref in (
+            getattr(turn, "resolved_action_id", None),
+            getattr(turn, "pending_action_id", None),
+        ):
+            if ref is not None and ref not in action_ids:
+                action_ids.append(ref)
+    if not action_ids:
+        return []
+    rows = (
+        await db.execute(
+            select(PendingAction).where(
+                PendingAction.id.in_(action_ids),
+                PendingAction.user_id == user_id,
+            )
+        )
+    ).scalars().all()
+    by_id = {row.id: row for row in rows}
+    ordered: list[str] = []
+    for ref in action_ids:
+        row = by_id.get(ref)
+        if row is None:
+            continue
+        outcome = row.outcome or {}
+        arguments = row.arguments or {}
+        for candidate in (
+            outcome.get("task_id"),
+            arguments.get("task_id"),
+        ):
+            if (
+                isinstance(candidate, str)
+                and candidate
+                and candidate not in ordered
+            ):
+                ordered.append(candidate)
+    return ordered
+
+
+async def _open_tasks_in_list_order(
+    db: AsyncSession, user_id: uuid.UUID
+) -> list:
+    """Open tasks in the app's list order (due date, then newest)."""
+    return list(
+        (
+            await db.execute(
+                select(Task)
+                .where(
+                    Task.user_id == user_id,
+                    Task.is_deleted.is_(False),
+                    Task.status.in_(
+                        [StatusEnum.pending, StatusEnum.in_progress]
+                    ),
+                )
+                .order_by(Task.due_date.asc().nulls_last(), Task.created_at.desc())
+                .limit(_REFERENCE_OPEN_LIMIT)
+            )
+        ).scalars().all()
+    )
+
+
+async def _resolve_reference(
+    db: AsyncSession,
+    user: User,
+    phrase: str,
+    conversation_id: uuid.UUID | None,
+    *,
+    for_update: bool = False,
+) -> tuple[object | None, dict | None]:
+    """Resolve "it" / "the first one" without fuzzy title matching.
+
+    Pronouns use the conversation tracker: the newest linked task that is
+    still owned and not deleted. Completed or cancelled referents are
+    returned as-is so the modifiable gate explains them instead of silently
+    switching to an older, unrelated task. Ordinals index the open list in
+    app order; anything out of range, or a pronoun with no tracked task and
+    several open tasks, becomes an explicit numbered choice.
+    """
+    ordinal: int | None = None
+    if phrase in _ORDINAL_WORDS:
+        ordinal = _ORDINAL_WORDS[phrase]
+    elif phrase in ("last one", "the last one"):
+        ordinal = -1
+    else:
+        for word, number in _ORDINAL_WORDS.items():
+            if phrase in (f"{word} one", f"the {word} one"):
+                ordinal = number
+                break
+        if ordinal is None:
+            numbered = _REFERENCE_NUMBER.fullmatch(phrase)
+            if numbered:
+                ordinal = int(numbered.group(1))
+    if ordinal is not None:
+        open_tasks = await _open_tasks_in_list_order(db, user.id)
+        if not open_tasks:
+            return None, {"status": "not_found"}
+        index = len(open_tasks) - 1 if ordinal == -1 else ordinal - 1
+        if 0 <= index < len(open_tasks):
+            return open_tasks[index], None
+        return None, {
+            "status": "ambiguous",
+            "candidates": _candidate_display(open_tasks, user),
+            "_candidate_tasks": list(open_tasks[:5]),
+        }
+    if conversation_id is not None:
+        for candidate in await _recent_conversation_task_ids(
+            db, user.id, conversation_id
+        ):
+            try:
+                task_uuid = uuid.UUID(candidate)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            task = await task_service.get_task_by_id(
+                db, task_uuid, user.id, for_update=for_update
+            )
+            if task is None or getattr(task, "is_deleted", False):
+                return None, {"status": "not_found"}
+            return task, None
+    open_tasks = await _open_tasks_in_list_order(db, user.id)
+    if len(open_tasks) == 1:
+        return open_tasks[0], None
+    if len(open_tasks) > 1:
+        return None, {
+            "status": "ambiguous",
+            "candidates": _candidate_display(open_tasks, user),
+            "_candidate_tasks": list(open_tasks[:5]),
+        }
+    return None, {"status": "not_found"}
+
+
 async def _resolve_task(
     db: AsyncSession,
     user: User,
@@ -256,6 +476,7 @@ async def _resolve_task(
     *,
     open_only: bool,
     for_update: bool = False,
+    conversation_id: uuid.UUID | None = None,
 ) -> tuple[object | None, dict | None]:
     task_id = arguments.get("task_id")
     task_name = arguments.get("task_name")
@@ -270,6 +491,11 @@ async def _resolve_task(
         raise ActionValidationError(
             "missing_detail", "Please identify the task by its name"
         )
+    reference = _normalized_reference(task_name)
+    if reference is not None:
+        return await _resolve_reference(
+            db, user, reference, conversation_id, for_update=for_update
+        )
     matches = await find_tasks_by_name(
         db, user.id, task_name, open_only=open_only, for_update=for_update
     )
@@ -278,24 +504,8 @@ async def _resolve_task(
     if len(matches) > 1:
         return None, {
             "status": "ambiguous",
-            "candidates": [
-                {
-                    "title": task.title,
-                    "status": task.status.name.lower(),
-                    "deadline": (
-                        _format_user_datetime(
-                            task.due_date,
-                            user,
-                            date_only=bool(
-                                getattr(task, "due_date_is_all_day", False)
-                            ),
-                        )
-                        if task.due_date
-                        else None
-                    ),
-                }
-                for task in matches[:5]
-            ],
+            "candidates": _candidate_display(matches, user),
+            "_candidate_tasks": list(matches[:5]),
         }
     return matches[0], None
 
@@ -445,6 +655,74 @@ def _validate_requested_date(raw: object, message: str | None) -> None:
         )
 
 
+def _echo_clock(message: str, user: User, raw_due: object) -> str | None:
+    """The user-facing clock to echo in a date-clarification question.
+
+    Prefers the time actually written in the message; falls back to the
+    model's proposed clock (whose date is being questioned, not its time).
+    """
+    try:
+        mentions = _clock_mentions(message)
+    except ActionValidationError:
+        mentions = []
+    pool = [(hour, minute) for hour, minute, in_remind in mentions if not in_remind]
+    if not pool:
+        pool = [(hour, minute) for hour, minute, _ in mentions]
+    if pool:
+        hour, minute = pool[0]
+        suffix = "AM" if hour < 12 else "PM"
+        return f"{hour % 12 or 12}:{minute:02d} {suffix}"
+    if isinstance(raw_due, str) and len(raw_due.strip()) > 10:
+        try:
+            parsed = _parse_due_date(raw_due, user)
+        except ActionValidationError:
+            return None
+        if parsed is not None:
+            local = parsed.astimezone(_user_timezone(user))
+            suffix = "AM" if local.hour < 12 else "PM"
+            return f"{local.hour % 12 or 12}:{local.minute:02d} {suffix}"
+    return None
+
+
+def needs_detail_question(
+    tool_name: str, arguments: dict, message: str | None, user: User
+) -> str | None:
+    """One specific date question when a time was given without a date.
+
+    Returns None unless no date cue is present and a clock can be echoed
+    from the message or the model's proposal: anything else is either
+    complete or a model fault that must stay an error. The question echoes
+    the extracted title/task and clock so the follow-up turn preserves
+    them through history, and it matches the detail-follow-up pattern so
+    answering re-offers tools.
+    """
+    if tool_name not in ("create_task", "update_task") or not message:
+        return None
+    if _DATE_CUE.search(message):
+        return None
+    if "due_date" not in arguments:
+        return None
+    # A clock must be echoable from the message or the model's proposal;
+    # otherwise there is no partial detail worth preserving.
+    clock = _echo_clock(message, user, arguments.get("due_date"))
+    if clock is None:
+        return None
+    if tool_name == "create_task":
+        title = arguments.get("title")
+        if not isinstance(title, str) or not title.strip():
+            return None
+        return (
+            f'What date should I use for "{title.strip()}"? '
+            f"I have the time as {clock}."
+        )
+    task = arguments.get("task_name")
+    label = task.strip() if isinstance(task, str) and task.strip() else "that task"
+    return (
+        f"What date should I use for that change to {label}? "
+        f"I have the time as {clock}."
+    )
+
+
 def _task_is_modifiable(task) -> bool:
     return not getattr(task, "is_deleted", False) and task.status in (
         StatusEnum.pending,
@@ -498,6 +776,7 @@ async def validate_confirmation_tool(
     is_pending: bool = False,
     request_message: str | None = None,
     now: datetime | None = None,
+    conversation_id: uuid.UUID | None = None,
 ) -> tuple[dict, str] | dict:
     """Validate a proposed action and recheck task ownership before staging confirmation."""
     now = now or datetime.now(timezone.utc)
@@ -517,7 +796,7 @@ async def validate_confirmation_tool(
             )
         _validate_requested_date(arguments.get("due_date"), request_message)
         task, resolution = await _resolve_task(
-            db, user, arguments, open_only=True, for_update=is_pending
+            db, user, arguments, open_only=True, for_update=is_pending, conversation_id=conversation_id
         )
         if resolution is not None:
             return resolution
@@ -662,7 +941,7 @@ async def validate_confirmation_tool(
             allowed.add("_expected_state")
         _check_argument_keys(arguments, allowed)
         task, resolution = await _resolve_task(
-            db, user, arguments, open_only=True, for_update=is_pending
+            db, user, arguments, open_only=True, for_update=is_pending, conversation_id=conversation_id
         )
         if resolution is not None:
             return resolution
@@ -693,7 +972,7 @@ async def validate_confirmation_tool(
             allowed.add("_expected_state")
         _check_argument_keys(arguments, allowed)
         task, resolution = await _resolve_task(
-            db, user, arguments, open_only=True, for_update=is_pending
+            db, user, arguments, open_only=True, for_update=is_pending, conversation_id=conversation_id
         )
         if resolution is not None:
             return resolution
@@ -791,6 +1070,7 @@ async def execute_tool(
     request_message: str | None = None,
     now: datetime | None = None,
     from_pending: bool = False,
+    conversation_id: uuid.UUID | None = None,
 ) -> dict:
     """Apply a tool mutation without committing; the caller owns the transaction."""
     now = now or datetime.now(timezone.utc)
@@ -870,6 +1150,7 @@ async def execute_tool(
             is_pending=True,
             request_message=request_message,
             now=now,
+            conversation_id=conversation_id,
         )
         if isinstance(normalized, dict):
             return normalized
@@ -930,7 +1211,8 @@ async def execute_tool(
 
     if tool_name == "delete_task":
         normalized = await validate_confirmation_tool(
-            db, user, tool_name, arguments, is_pending=True
+            db, user, tool_name, arguments, is_pending=True,
+            conversation_id=conversation_id,
         )
         if isinstance(normalized, dict):
             return normalized
@@ -951,7 +1233,8 @@ async def execute_tool(
 
     if tool_name == "complete_task":
         normalized = await validate_confirmation_tool(
-            db, user, tool_name, arguments, is_pending=True, now=now
+            db, user, tool_name, arguments, is_pending=True, now=now,
+            conversation_id=conversation_id,
         )
         if isinstance(normalized, dict):
             return normalized

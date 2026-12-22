@@ -34,7 +34,12 @@ _COMPLETE_ACTION = re.compile(
 )
 _UPDATE_ACTION = re.compile(
     r"\b(reschedule|move|push back|change|update|postpone|"
-    r"set .*priority|change .*priority|mark .*priority)\b",
+    r"set .*priority|change .*priority|mark .*priority|"
+    # "Make it high priority" / "Bump this to low priority" name a level,
+    # so they cannot be "make my priority list"-style creations. The level
+    # qualifier keeps those creations routed to create_task below.
+    r"make .{0,30}\b(high|medium|low)\b.{0,10}\bpriority\b|"
+    r"bump .{0,30}\b(high|medium|low)\b.{0,10}\bpriority\b)\b",
     re.I,
 )
 _CREATE_ACTION = re.compile(

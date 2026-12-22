@@ -782,3 +782,120 @@ class OverdueParityTests(unittest.IsolatedAsyncioTestCase):
         # Start of today in the device zone: midnight wall time there.
         local = boundary.astimezone(ZoneInfo("Pacific/Kiritimati"))
         self.assertEqual((local.hour, local.minute, local.second), (0, 0, 0))
+
+
+class CardDecisionPersistenceTests(unittest.IsolatedAsyncioTestCase):
+    """P0.2: card taps persist their verified outcome to history."""
+
+    def _db(self, pending, recorded, conversation):
+        db = FakeSession()
+        db.execute = AsyncMock(side_effect=[
+            FakeResult(pending),
+            FakeResult(recorded),
+            FakeResult(conversation),
+        ])
+        return db
+
+    def _pending(self, summary='Add task "meditate"'):
+        return SimpleNamespace(
+            id=uuid.uuid4(),
+            user_id=uuid.uuid4(),
+            conversation_id=uuid.uuid4(),
+            summary=summary,
+        )
+
+    async def test_confirm_records_verified_outcome(self):
+        from app.ai.models import AIInteraction
+
+        pending = self._pending()
+        user = SimpleNamespace(id=pending.user_id)
+        conversation = SimpleNamespace(
+            id=pending.conversation_id,
+            updated_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        )
+        db = self._db(pending, [], conversation)
+        outcome = {"status": "created", "title": "meditate"}
+        interaction = await ai_service.record_card_decision(
+            db, user, pending.id, "confirm", outcome
+        )
+        self.assertIsInstance(interaction, AIInteraction)
+        self.assertEqual(interaction.user_id, user.id)
+        self.assertEqual(interaction.conversation_id, pending.conversation_id)
+        self.assertEqual(interaction.intent, "task_action_card_decision")
+        self.assertIn("Confirmed", interaction.question)
+        self.assertIn("meditate", interaction.question)
+        self.assertIn("meditate", interaction.response)
+        self.assertIn("added", interaction.response)
+        self.assertEqual(interaction.resolved_action_id, pending.id)
+        self.assertEqual(interaction.resolved_action_status, "created")
+        self.assertTrue(interaction.tool_used)
+        db.commit.assert_awaited_once()
+        self.assertGreater(
+            conversation.updated_at, datetime(2020, 1, 1, tzinfo=timezone.utc)
+        )
+
+    async def test_reject_records_cancellation(self):
+        pending = self._pending()
+        user = SimpleNamespace(id=pending.user_id)
+        db = self._db(pending, [], None)
+        outcome = {"status": "rejected"}
+        interaction = await ai_service.record_card_decision(
+            db, user, pending.id, "reject", outcome
+        )
+        self.assertIn("Rejected", interaction.question)
+        self.assertIn("Nothing was changed", interaction.response)
+        self.assertEqual(interaction.resolved_action_status, "rejected")
+
+    async def test_repeat_tap_after_terminal_outcome_records_nothing(self):
+        pending = self._pending()
+        user = SimpleNamespace(id=pending.user_id)
+        recorded = [
+            SimpleNamespace(
+                resolved_action_id=pending.id, resolved_action_status="created"
+            )
+        ]
+        db = self._db(pending, recorded, None)
+        outcome = {"status": "created", "already_resolved": True}
+        interaction = await ai_service.record_card_decision(
+            db, user, pending.id, "confirm", outcome
+        )
+        self.assertIsNone(interaction)
+        db.add.assert_not_called()
+        db.commit.assert_not_awaited()
+
+    async def test_retry_after_failed_attempt_records_again(self):
+        pending = self._pending()
+        user = SimpleNamespace(id=pending.user_id)
+        recorded = [
+            SimpleNamespace(
+                resolved_action_id=pending.id, resolved_action_status="pending"
+            )
+        ]
+        db = self._db(pending, recorded, None)
+        outcome = {"status": "created", "title": "meditate"}
+        interaction = await ai_service.record_card_decision(
+            db, user, pending.id, "confirm", outcome
+        )
+        self.assertIsNotNone(interaction)
+        self.assertIn("meditate", interaction.response)
+        db.commit.assert_awaited_once()
+
+    async def test_expired_outcome_is_recorded_accurately(self):
+        pending = self._pending()
+        user = SimpleNamespace(id=pending.user_id)
+        db = self._db(pending, [], None)
+        outcome = {"status": "expired"}
+        interaction = await ai_service.record_card_decision(
+            db, user, pending.id, "confirm", outcome
+        )
+        self.assertIn("expired", interaction.response)
+        self.assertEqual(interaction.resolved_action_status, "expired")
+
+    async def test_missing_pending_records_nothing(self):
+        user = _user()
+        db = self._db(None, [], None)
+        interaction = await ai_service.record_card_decision(
+            db, user, uuid.uuid4(), "confirm", {"status": "created"}
+        )
+        self.assertIsNone(interaction)
+        db.add.assert_not_called()

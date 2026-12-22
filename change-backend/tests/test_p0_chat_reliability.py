@@ -387,6 +387,105 @@ class PendingFirstChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("waiting for confirmation", result.message)
 
 
+class LonePendingFallbackTests(unittest.IsolatedAsyncioTestCase):
+    """P0.6: one unexpired proposal stays confirmable without turn linkage."""
+
+    def _chat_harness(self, db, turns, confirm=None, coaching=None):
+        conversation = SimpleNamespace(
+            id=uuid.uuid4(), updated_at=datetime.now(timezone.utc)
+        )
+        patches = [
+            patch.object(
+                ai_service, "continue_conversation",
+                new=AsyncMock(return_value=conversation),
+            ),
+            patch.object(
+                ai_service, "load_recent_turns", new=AsyncMock(return_value=turns)
+            ),
+        ]
+        if coaching is None:
+            patches.append(
+                patch.object(
+                    ai_service, "assemble_coaching_context",
+                    new=AsyncMock(
+                        side_effect=AssertionError("must not reach Gemini")
+                    ),
+                )
+            )
+        else:
+            patches.append(
+                patch.object(
+                    ai_service, "assemble_coaching_context",
+                    new=AsyncMock(return_value=coaching),
+                )
+            )
+        if confirm is not None:
+            patches.append(
+                patch.object(
+                    action_service, "confirm_pending_action", new=confirm
+                )
+            )
+        return conversation, patches
+
+    async def test_yes_executes_lone_proposal_without_turn_linkage(self):
+        pending_id = uuid.uuid4()
+        user = SimpleNamespace(id=uuid.uuid4())
+        db = FakeSession([_pending_row(pending_id)])
+        confirm = AsyncMock(return_value={"status": "created"})
+        conversation, patches = self._chat_harness(db, [], confirm=confirm)
+        for entered in patches:
+            entered.start()
+        try:
+            result = await ai_service.handle_chat(
+                db, user, "Yes", conversation_id=conversation.id
+            )
+        finally:
+            for entered in patches:
+                entered.stop()
+        confirm.assert_awaited_once_with(db, user, pending_id, commit=False)
+        self.assertEqual(result.resolved_action_status, "created")
+
+    async def test_two_open_proposals_never_fall_back(self):
+        user = SimpleNamespace(id=uuid.uuid4())
+        db = FakeSession([_pending_row(uuid.uuid4()), _pending_row(uuid.uuid4())])
+        confirm = AsyncMock(return_value={"status": "created"})
+        conversation, patches = self._chat_harness(
+            db, [], confirm=confirm, coaching=_coaching()
+        )
+        for entered in patches:
+            entered.start()
+        try:
+            with patch.object(
+                ai_service.gemini, "generate_chat_response_with_tools",
+                return_value={"text": "Which one did you mean?", "tool_call": None},
+            ):
+                result = await ai_service.handle_chat(
+                    db, user, "Yes", conversation_id=conversation.id
+                )
+        finally:
+            for entered in patches:
+                entered.stop()
+        confirm.assert_not_awaited()
+        self.assertEqual(result.message, "Which one did you mean?")
+
+    async def test_stale_flag_survives_when_no_lone_proposal_exists(self):
+        pending_id = uuid.uuid4()
+        user = SimpleNamespace(id=uuid.uuid4())
+        db = FakeSession([])
+        latest = SimpleNamespace(pending_action_id=pending_id)
+        conversation, patches = self._chat_harness(db, [latest])
+        for entered in patches:
+            entered.start()
+        try:
+            result = await ai_service.handle_chat(
+                db, user, "Yes", conversation_id=conversation.id
+            )
+        finally:
+            for entered in patches:
+                entered.stop()
+        self.assertIn("no longer waiting", result.message)
+
+
 class HonestyGuardTests(unittest.TestCase):
     def test_tool_availability_excuses_are_replaced(self):
         for text in (

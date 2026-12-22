@@ -18,6 +18,7 @@ from app.ai.tool_executor import (
     ERROR_COPY,
     execute_tool,
     find_tasks_by_name,
+    needs_detail_question,
     validate_confirmation_tool,
 )
 from app.users.models import User
@@ -118,6 +119,40 @@ async def resolve_action_reference(
     return None
 
 
+def _error_outcome(
+    user: User,
+    tool_name: str,
+    arguments: dict,
+    request_message: str | None,
+    error: ValueError,
+) -> dict:
+    """Error outcome, or a date-clarification question when one applies.
+
+    A time-without-date request is missing information, not a failure:
+    asking one specific question (with the extracted title and clock
+    echoed back) lets the follow-up complete the same proposal instead
+    of forcing the user to repeat everything.
+    """
+    if getattr(error, "code", None) == "ambiguous_datetime":
+        question = needs_detail_question(
+            tool_name,
+            arguments if isinstance(arguments, dict) else {},
+            request_message,
+            user,
+        )
+        if question is not None:
+            return {
+                "status": "needs_detail",
+                "question": question,
+                "kind": tool_name,
+            }
+    return {
+        "status": "error",
+        "error_code": getattr(error, "code", "invalid_request"),
+        "reason": str(error),
+    }
+
+
 async def handle_tool_call(
     db: AsyncSession,
     user: User,
@@ -147,13 +182,12 @@ async def handle_tool_call(
                 tool_name,
                 arguments,
                 request_message=request_message,
+                conversation_id=conversation_id,
             )
         except ValueError as error:
-            return {
-                "status": "error",
-                "error_code": getattr(error, "code", "invalid_request"),
-                "reason": str(error),
-            }
+            return _error_outcome(
+                user, tool_name, arguments, request_message, error
+            )
         if isinstance(validated, dict):
             if validated.get("status") == "ambiguous":
                 return await _stage_selection(
@@ -163,6 +197,7 @@ async def handle_tool_call(
                     original_tool=tool_name,
                     original_args=arguments if isinstance(arguments, dict) else {},
                     request_message=request_message,
+                    pre_resolved=validated.get("_candidate_tasks"),
                 )
             return validated
         safe_arguments, summary = validated
@@ -211,14 +246,13 @@ async def handle_tool_call(
 
     try:
         outcome = await execute_tool(
-            db, user, tool_name, arguments, request_message=request_message
+            db, user, tool_name, arguments, request_message=request_message,
+            conversation_id=conversation_id,
         )
     except ValueError as error:
-        return {
-            "status": "error",
-            "error_code": getattr(error, "code", "invalid_request"),
-            "reason": str(error),
-        }
+        return _error_outcome(
+            user, tool_name, arguments, request_message, error
+        )
     return outcome
 
 
@@ -261,19 +295,25 @@ async def _stage_selection(
     original_tool: str,
     original_args: dict,
     request_message: str | None,
+    pre_resolved: list | None = None,
 ) -> dict:
     """Persist a task-number choice instead of silently picking a task.
 
     Task IDs are re-resolved server-side here so the validator's public
     candidate shape stays ID-free; the numbered message is built from the
     same rows that are persisted, so prose and stored order always agree.
+    Reference-based ambiguity (pronouns, out-of-range ordinals) arrives
+    with pre-resolved rows, since no title exists to search for.
     """
-    task_name = original_args.get("task_name")
-    matches = (
-        await find_tasks_by_name(db, user.id, task_name, open_only=True)
-        if isinstance(task_name, str) and task_name.strip()
-        else []
-    )
+    if pre_resolved is not None:
+        matches = list(pre_resolved)
+    else:
+        task_name = original_args.get("task_name")
+        matches = (
+            await find_tasks_by_name(db, user.id, task_name, open_only=True)
+            if isinstance(task_name, str) and task_name.strip()
+            else []
+        )
     if len(matches) == 1:
         try:
             validated = await validate_confirmation_tool(
@@ -424,7 +464,9 @@ async def confirm_pending_action(
 
     try:
         outcome = await execute_tool(
-            db, user, pending.tool_name, pending.arguments, from_pending=True
+            db, user, pending.tool_name, pending.arguments, from_pending=True,
+            # NOT NULL on real rows; getattr keeps partial test doubles working.
+            conversation_id=getattr(pending, "conversation_id", None),
         )
         if outcome.get("status") == "error":
             await db.rollback()

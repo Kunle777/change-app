@@ -361,7 +361,19 @@ async def confirm_pending_action_route(
         )
         if pending_id is None:
             return {"status": "error", "retryable": False}
-        return await action_service.confirm_pending_action(db, current_user, pending_id)
+        outcome = await action_service.confirm_pending_action(db, current_user, pending_id)
+        try:
+            await service.record_card_decision(
+                db, current_user, pending_id, "confirm", outcome
+            )
+        except Exception:
+            # The decision already committed; a recording failure must not
+            # rewrite the verified outcome, only skip the history turn.
+            logger.error(
+                "Card confirm recording failed request_id=%s",
+                request.state.request_id,
+            )
+        return outcome
     except ValueError as error:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
     except Exception as error:
@@ -385,7 +397,16 @@ async def reject_pending_action_route(
     )
     if pending_id is None:
         return {"status": "error", "retryable": False}
-    return await action_service.reject_pending_action(db, current_user, pending_id)
+    outcome = await action_service.reject_pending_action(db, current_user, pending_id)
+    try:
+        await service.record_card_decision(
+            db, current_user, pending_id, "reject", outcome
+        )
+    except Exception:
+        # The decision already committed; a recording failure must not
+        # rewrite the verified outcome, only skip the history turn.
+        logger.error("Card reject recording failed")
+    return outcome
 
 
 @router.post("/evening-summary", response_model=ChatResponse)

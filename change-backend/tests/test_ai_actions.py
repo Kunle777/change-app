@@ -815,7 +815,13 @@ class AIActionTests(unittest.IsolatedAsyncioTestCase):
         pending_id = uuid.uuid4()
         conversation = SimpleNamespace(id=uuid.uuid4(), updated_at=datetime.now(timezone.utc))
         latest = SimpleNamespace(pending_action_id=pending_id)
-        db = FakeSession([_pending_row(pending_id, status="confirmed")])
+        db = FakeSession()
+        # Turn linkage sees the confirmed row; the fallback query filters
+        # to still-pending rows, so it finds nothing to resurrect.
+        db.execute = AsyncMock(side_effect=[
+            FakeResult([_pending_row(pending_id, status="confirmed")]),
+            FakeResult([]),
+        ])
         user = SimpleNamespace(id=uuid.uuid4())
         with patch.object(
             ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
@@ -1795,6 +1801,186 @@ class ReminderToolTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("30 minutes before", SYSTEM_PROMPT)
         self.assertIn("Never claim a notification was delivered", SYSTEM_PROMPT)
+
+
+class CreationClarificationTests(unittest.IsolatedAsyncioTestCase):
+    """P0.1: clear creations reach a card; time-without-date asks once."""
+
+    def _coaching(self, **overrides):
+        values = dict(
+            intent="general_coaching",
+            plan=SimpleNamespace(action_intent=True),
+            system_prompt="sys",
+            history=[],
+            context_payload="",
+            allow_tools=True,
+            allowed_tool_names=frozenset({"create_task"}),
+            action_request_message="",
+            require_confirmation=True,
+            memory_sources=[],
+            context_used="",
+            freshness=SimpleNamespace(tier=SimpleNamespace(value="rich")),
+            estimated_input_tokens=100,
+        )
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    def _user(self):
+        return SimpleNamespace(
+            id=uuid.uuid4(), last_active_timezone="Africa/Lagos"
+        )
+
+    async def test_create_with_time_but_no_date_asks_one_question(self):
+        outcome = await action_service.handle_tool_call(
+            FakeSession(),
+            self._user(),
+            uuid.uuid4(),
+            "create_task",
+            {"title": "meditate", "due_date": "2030-01-04T20:00:00"},
+            eligible=True,
+            request_message="Create a task to meditate at 8 PM.",
+        )
+        self.assertEqual(outcome["status"], "needs_detail")
+        self.assertIn("meditate", outcome["question"])
+        self.assertIn("8:00 PM", outcome["question"])
+        self.assertTrue(outcome["question"].startswith("What date"))
+
+    async def test_forced_create_with_time_but_no_date_asks_one_question(self):
+        outcome = await action_service.handle_tool_call(
+            FakeSession(),
+            self._user(),
+            uuid.uuid4(),
+            "create_task",
+            {"title": "meditate", "due_date": "2030-01-04T20:00:00"},
+            eligible=True,
+            force_confirmation=True,
+            request_message="Create a task to meditate at 8 PM.",
+        )
+        self.assertEqual(outcome["status"], "needs_detail")
+
+    async def test_reschedule_with_time_but_no_date_asks_one_question(self):
+        outcome = await action_service.handle_tool_call(
+            FakeSession(),
+            self._user(),
+            uuid.uuid4(),
+            "update_task",
+            {"task_name": "it", "due_date": "2030-01-04T14:00:00"},
+            eligible=True,
+            request_message="Move it to 2 PM.",
+        )
+        self.assertEqual(outcome["status"], "needs_detail")
+        self.assertIn("2:00 PM", outcome["question"])
+
+    async def test_model_omitting_a_stated_date_stays_an_error(self):
+        outcome = await action_service.handle_tool_call(
+            FakeSession(),
+            self._user(),
+            uuid.uuid4(),
+            "create_task",
+            {"title": "reading"},
+            eligible=True,
+            request_message="Add reading to my tasks for Friday.",
+        )
+        self.assertEqual(outcome["status"], "error")
+        self.assertEqual(outcome["error_code"], "ambiguous_datetime")
+
+    def test_detail_question_reopens_the_tool_gate(self):
+        from app.ai.intent_router import (
+            _ACTION_DETAILS_QUESTION,
+            is_action_detail_follow_up,
+        )
+
+        original = "Create a task to meditate at 8 PM."
+        question = tool_executor.needs_detail_question(
+            "create_task",
+            {"title": "meditate", "due_date": "2030-01-04T20:00:00"},
+            original,
+            self._user(),
+        )
+        self.assertIsNotNone(question)
+        self.assertIsNotNone(_ACTION_DETAILS_QUESTION.search(question))
+        self.assertTrue(is_action_detail_follow_up("today", original, question))
+        self.assertTrue(is_action_detail_follow_up("Friday", original, question))
+
+    def test_creation_examples_route_to_create_tool(self):
+        from app.ai.intent_router import is_action_request, plan_sources
+        from app.ai.tool_policy import decide_tools
+
+        for message in (
+            "Create a task to meditate at 8 PM.",
+            "Remind me to call mum tomorrow.",
+            "Add reading to my tasks for Friday.",
+        ):
+            with self.subTest(message=message):
+                self.assertTrue(is_action_request(message), message)
+                decision = decide_tools(
+                    plan_sources(message),
+                    RetrievalResult("none_found", mode="vector"),
+                    action_message=message,
+                )
+                self.assertTrue(decision.offer_tools, message)
+                self.assertEqual(
+                    decision.allowed_tool_names,
+                    frozenset({"create_task"}),
+                    message,
+                )
+        # "I need to <verb>" names no operation, so both tools stay
+        # available and the model picks creation from context.
+        decision = decide_tools(
+            plan_sources("I need to exercise this evening."),
+            RetrievalResult("none_found", mode="vector"),
+            action_message="I need to exercise this evening.",
+        )
+        self.assertTrue(decision.offer_tools)
+        self.assertIn("create_task", decision.allowed_tool_names)
+
+    async def test_detail_answer_completes_the_card_without_duplicates(self):
+        from app.ai.models import PendingAction
+
+        user = self._user()
+        conversation = SimpleNamespace(
+            id=uuid.uuid4(), updated_at=datetime.now(timezone.utc)
+        )
+        db = FakeSession()
+        db.add = Mock(
+            side_effect=lambda obj: setattr(obj, "id", obj.id or uuid.uuid4())
+        )
+        coaching = self._coaching(
+            action_request_message="Create a task to meditate at 8 PM today",
+        )
+        with patch.object(
+            ai_service, "continue_conversation", new=AsyncMock(return_value=conversation)
+        ), patch.object(
+            ai_service, "load_recent_turns", new=AsyncMock(return_value=[])
+        ), patch.object(
+            ai_service, "assemble_coaching_context", new=AsyncMock(return_value=coaching)
+        ), patch.object(
+            ai_service.gemini, "generate_chat_response_with_tools",
+            return_value={
+                "text": None,
+                "tool_call": {
+                    "name": "create_task",
+                    "args": {
+                        "title": "meditate",
+                        "due_date": "2030-01-04T20:00:00",
+                    },
+                },
+            },
+        ):
+            result = await ai_service.handle_chat(
+                db, user, "today", conversation_id=conversation.id
+            )
+        staged = [
+            call.args[0]
+            for call in db.add.call_args_list
+            if isinstance(call.args[0], PendingAction)
+        ]
+        self.assertEqual(len(staged), 1)
+        self.assertEqual(staged[0].arguments["title"], "meditate")
+        self.assertIsNotNone(result.pending_action_id)
+        self.assertIn("meditate", result.message)
+        self.assertIn("8:00 PM", result.message)
+        self.assertIn("30 minutes before", result.message)
 
 
 if __name__ == "__main__":

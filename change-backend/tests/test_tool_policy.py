@@ -80,6 +80,37 @@ class DecisionTests(unittest.TestCase):
         )
         self.assertEqual(d.allowed_tool_names, frozenset({"update_task"}))
 
+    def test_priority_phrasings_expose_update_task(self):
+        for message in (
+            "Make it high priority.",
+            "Bump this to high priority.",
+            "Set this task to high priority.",
+            "Change its priority to low.",
+            "Mark the gym task medium priority.",
+            "Make this a high priority task",
+        ):
+            with self.subTest(message=message):
+                plan = plan_sources(message)
+                self.assertTrue(plan.action_intent, message)
+                d = decide_tools(plan, NONE, action_message=message)
+                self.assertTrue(d.offer_tools, message)
+                self.assertEqual(
+                    d.allowed_tool_names, frozenset({"update_task"}), message
+                )
+
+    def test_priority_list_creation_still_routes_to_create(self):
+        for message in (
+            "make my priority list",
+            "Create a weekend priority list",
+        ):
+            with self.subTest(message=message):
+                plan = plan_sources(message)
+                self.assertTrue(plan.action_intent, message)
+                d = decide_tools(plan, NONE, action_message=message)
+                self.assertEqual(
+                    d.allowed_tool_names, frozenset({"create_task"}), message
+                )
+
     def test_prompt_wording(self):
         self.assertNotIn("cannot create or change tasks", MEMORY_RULES)
         self.assertIn("current message", MEMORY_RULES)
@@ -202,6 +233,35 @@ class NoToolsHonestyTests(unittest.TestCase):
 
         response = _safe_model_response("I moved Sing barry to 6 pm.", action_requested=True)
         self.assertNotIn("moved Sing barry", response)
+
+    def test_passive_success_claims_are_caught_in_every_word_order(self):
+        from app.ai.service import _safe_model_response
+
+        for text in (
+            "Your task has been added.",
+            "Your task was created.",
+            "The task has been rescheduled.",
+            "This task is now completed.",
+            "That task was updated.",
+            "Your tasks have been moved to Friday.",
+            "It has been cancelled.",
+        ):
+            with self.subTest(text=text):
+                response = _safe_model_response(text, action_requested=True)
+                self.assertIn("haven't changed anything yet", response)
+
+    def test_task_status_prose_without_completion_verbs_passes_through(self):
+        from app.ai.service import _safe_model_response
+
+        for text in (
+            "Your tasks for today are listed above.",
+            "That task is still open.",
+            "Your task list looks manageable.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    _safe_model_response(text, action_requested=False), text
+                )
 
     def test_model_cannot_fabricate_in_flight_execution_on_action_turns(self):
         from app.ai.service import _safe_model_response
