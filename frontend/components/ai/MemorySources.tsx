@@ -19,7 +19,7 @@ export default function MemorySources({ sources }: { sources?: MemorySource[] })
       <TouchableOpacity
         onPress={() => setOpen((value) => !value)}
         accessibilityRole="button"
-        accessibilityLabel="Show the entries Elvyn looked at"
+        accessibilityLabel="Show the entries behind this answer"
         style={{
           alignSelf: 'flex-start',
           backgroundColor: colors.primarySoft,

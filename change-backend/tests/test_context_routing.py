@@ -6,7 +6,12 @@ os.environ.setdefault(
     "postgresql+asyncpg://test:test@127.0.0.1:5432/change_app_test",
 )
 
-from app.ai.intent_router import is_action_request, mentions_open_task, plan_sources  # noqa: E402
+from app.ai.intent_router import (  # noqa: E402
+    is_action_request,
+    is_follow_up,
+    mentions_open_task,
+    plan_sources,
+)
 from app.ai.prompt_builder import SYSTEM_PROMPT  # noqa: E402
 
 TITLES = ["Finish portfolio website", "Pay electricity bill"]
@@ -83,6 +88,12 @@ class ComposablePlanTests(unittest.TestCase):
         self.assertIn("challenge self-blame", SYSTEM_PROMPT)
         self.assertIn("Do not automatically redirect to overdue tasks", SYSTEM_PROMPT)
 
+    def test_current_instruction_overrides_older_context(self):
+        self.assertIn(
+            "current message overrides older context", SYSTEM_PROMPT
+        )
+        self.assertIn("Answer the question actually asked", SYSTEM_PROMPT)
+
     def test_sources_are_independent(self):
         # Memory cue + task cue in the same message select both, not one winner.
         p = plan("Remind me to send the portfolio, like I mentioned last week")
@@ -133,6 +144,28 @@ class FollowUpTests(unittest.TestCase):
     def test_follow_up_never_inherits_an_action(self):
         p = plan_sources("and tomorrow?", previous_question="Add a task to call mum", task_titles=TITLES)
         self.assertFalse(p.action_intent)
+
+    def test_wh_continuations_keep_the_previous_topic(self):
+        for message in (
+            "what did we agree last week",
+            "what does my list look like now",
+            "which one did you mean for Friday",
+            "show me the rest of them please",
+            "tell me more about that pattern",
+        ):
+            with self.subTest(message=message):
+                self.assertTrue(is_follow_up(message), message)
+                p = plan_sources(
+                    message,
+                    previous_question="What did I write about my portfolio last week?",
+                    task_titles=TITLES,
+                )
+                self.assertTrue(p.need_memory, message)
+
+    def test_long_standalone_request_starts_fresh(self):
+        self.assertFalse(
+            is_follow_up("please summarize everything we discussed yesterday")
+        )
 
     def test_date_answer_after_action_clarification_is_eligible(self):
         p = plan_sources(

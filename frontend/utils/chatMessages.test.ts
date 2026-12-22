@@ -76,6 +76,10 @@ describe('outcomeText', () => {
       expect(outcomeText(status)).toBeNull();
     },
   );
+
+  it('returns null for superseded: the revised proposal is the narration', () => {
+    expect(outcomeText('superseded')).toBeNull();
+  });
 });
 
 describe('resolvedCardLabel', () => {
@@ -92,6 +96,8 @@ describe('resolvedCardLabel', () => {
     ['resolved', 'Selected'],
     ['selecting', 'Waiting for your pick — reply with the number'],
     ['unknown', 'Status unavailable — open this chat again'],
+    ['superseded', 'Revised — see the updated proposal below'],
+    ['clarifying', 'Waiting for details — reply above'],
   ])('renders %s explicitly', (status, expected) => {
     expect(resolvedCardLabel(status)).toBe(expected);
   });
@@ -256,6 +262,29 @@ describe('mapConversationMessages', () => {
 
     expect(messages).toHaveLength(3);
     expect(messages[2].text).toContain('no longer available');
+  });
+
+  it('never narrates a superseded proposal as rejected', () => {
+    const messages = mapConversationMessages(
+      detail([turn({ pending_action_id: 'pa_1' })]),
+      [pending({ status: 'superseded' })],
+    );
+
+    expect(messages).toHaveLength(2);
+    expect(messages[1].pendingActionStatus).toBe('superseded');
+    expect(messages.some((message) => message.id.includes('-outcome'))).toBe(false);
+  });
+
+  it('suppresses outcome bubbles narrated on already-loaded pages', () => {
+    const messages = mapConversationMessages(
+      detail([turn({ pending_action_id: 'pa_1' })]),
+      [pending({ status: 'created', result_title: 'Call mum' })],
+      false,
+      ['pa_1'],
+    );
+
+    expect(messages).toHaveLength(2);
+    expect(messages.some((message) => message.id.includes('-outcome'))).toBe(false);
   });
 });
 

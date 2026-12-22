@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import date, datetime, timezone
 from uuid import UUID
 
@@ -29,6 +30,7 @@ from app.ai.intent_router import is_action_request
 from app.ai.errors import AIRequestError, classify_ai_failure
 from app.ai.safe_text import redact_internal_identifiers
 from app.memory.policy import lock_ai_processing_access
+from app.memory.retrieval import to_cited_sources
 from app.users.models import User
 
 logger = logging.getLogger(__name__)
@@ -291,6 +293,21 @@ def _safe_model_response(
     return value
 
 
+def _filter_memory_sources(coaching, final_message: str, timezone_name) -> list:
+    """Cards for cited entries only (vector search).
+
+    Attribution follows actual use: only entries the answer cites keep
+    their cards, so unrelated retrieved messages never appear as
+    sources. Browse listings are the answer itself, so they keep every
+    card.
+    """
+    sources = coaching.memory_sources
+    memory_result = getattr(coaching, "memory", None)
+    if sources and getattr(memory_result, "mode", None) == "vector":
+        return to_cited_sources(memory_result.memories, final_message, timezone_name)
+    return sources
+
+
 def action_outcome_message(outcome: dict) -> str:
     """User-facing text for a tool outcome.
 
@@ -530,6 +547,15 @@ _CLARIFY_HEDGE = re.compile(
     re.I,
 )
 _CORRECTION_HEDGE = re.compile(r"\b(instead|actually|rather)\b", re.I)
+# Explicit reschedules without action-request verbs ("Set the time to 2
+# pm"): verb + schedule noun + preposition, in that order, so questions
+# ("What time did you set?") never match.
+_CORRECTION_RESCHEDULE = re.compile(
+    r"\b(set|shift|postpone|push|bring)\b.{0,25}"
+    r"\b(the\s+)?(time|date|day|deadline|due(\s+date)?|reminder)\b.{0,12}"
+    r"\b(to|for|at|on)\b",
+    re.I,
+)
 _CORRECT_VERB = re.compile(
     r"\b(add|create|make|schedule|remind|reschedule|move|push|change|"
     r"update|cancel|delete|remove|rename|bump)\b",
@@ -588,6 +614,8 @@ def _classify_pending_reply(message: str) -> str:
         # "Yes, move it to Friday": confirmation language carrying a
         # correction revises the proposal instead of confirming it.
         return "correct"
+    if _CORRECTION_RESCHEDULE.search(message):
+        return "correct"
     if is_action_request(message):
         if _PROPOSAL_REFERENCE.search(message) or _CORRECTION_HEDGE.search(message):
             return "correct"
@@ -608,6 +636,229 @@ def _classify_pending_reply(message: str) -> str:
     ):
         return "clarify"
     return "unrelated"
+
+
+_DRAFT_CANCEL = re.compile(
+    r"^\s*(cancel|stop|never\s*mind|nevermind|forget\s+(it|about\s+it)|"
+    r"drop\s+it|don't\s+bother)\s*[.!]*\s*$",
+    re.I,
+)
+_DRAFT_NO = re.compile(r"^\s*(no|nope)\s*[.!]*\s*$", re.I)
+
+
+async def _active_draft_action(
+    db: AsyncSession, user_id: UUID, conversation_id: UUID
+) -> PendingAction | None:
+    """The newest unexpired clarification draft in this conversation."""
+    rows = list(
+        (
+            await db.execute(
+                select(PendingAction)
+                .where(
+                    PendingAction.user_id == user_id,
+                    PendingAction.conversation_id == conversation_id,
+                    PendingAction.status == PendingActionStatus.CLARIFYING.value,
+                    PendingAction.expires_at > datetime.now(timezone.utc),
+                )
+                .order_by(PendingAction.created_at.desc())
+                .limit(1)
+            )
+        ).scalars().all()
+        or []
+    )
+    # The WHERE clause already scopes this; the Python-side check keeps
+    # callers honest when the session returns unfiltered rows.
+    for row in rows:
+        if getattr(row, "status", None) == PendingActionStatus.CLARIFYING.value:
+            return row
+    return None
+
+
+async def _handle_draft_message(
+    db: AsyncSession,
+    user,
+    conversation,
+    draft: PendingAction,
+    message: str,
+    idempotency_key,
+    *,
+    has_pending: bool,
+) -> ChatResponse | None:
+    """Route one turn against the open clarification draft, or None.
+
+    A detail answer completes the draft into a ready proposal. Bare
+    cancellations and a bare "no" drop it. Bare confirmations re-prompt:
+    a draft is not ready, so "yes" must never execute or invent anything.
+    Anything else falls through to normal handling so new requests are
+    never trapped behind an open clarification. Visible proposals win
+    ties: with a live card on screen, yes/no/cancel answer the card,
+    not the draft.
+    """
+    from app.ai.intent_router import is_action_detail_follow_up
+
+    stored = draft.arguments or {}
+    if not has_pending and (
+        _DRAFT_CANCEL.fullmatch(message or "")
+        or _DRAFT_NO.fullmatch(message or "")
+    ):
+        outcome = await action_service.cancel_draft_action(
+            db, user, draft.id, commit=False
+        )
+        final_message = _action_response(outcome)
+        interaction = AIInteraction(
+            user_id=user.id,
+            conversation_id=conversation.id,
+            intent="task_action_draft_cancel",
+            question=message,
+            response=final_message,
+            status="success",
+            tool_used=True,
+            tool_name="cancel_draft_action",
+            resolved_action_id=draft.id,
+            resolved_action_status="cancelled",
+            idempotency_key=idempotency_key,
+        )
+        conversation.updated_at = datetime.now(timezone.utc)
+        db.add(interaction)
+        replayed = await _commit_chat_interaction(db, user.id, idempotency_key)
+        if replayed:
+            return replayed
+        return ChatResponse(
+            intent="task_action_draft_cancel",
+            message=final_message,
+            conversation_id=conversation.id,
+        )
+    if is_action_detail_follow_up(
+        message, stored.get("_request_message"), stored.get("_question")
+    ):
+        outcome = await action_service.complete_draft_action(
+            db, user, draft.id, message, commit=False
+        )
+        status = outcome.get("status")
+        if status == "needs_detail":
+            final_message = _action_response(outcome)
+            # No pending_action_id: a draft is not a proposal, so the turn
+            # must neither render a card nor feed the stale-proposal flag.
+            interaction = AIInteraction(
+                user_id=user.id,
+                conversation_id=conversation.id,
+                intent="task_action_clarification",
+                question=message,
+                response=final_message,
+                status="needs_detail",
+                idempotency_key=idempotency_key,
+            )
+            conversation.updated_at = datetime.now(timezone.utc)
+            db.add(interaction)
+            replayed = await _commit_chat_interaction(db, user.id, idempotency_key)
+            if replayed:
+                return replayed
+            return ChatResponse(
+                intent="task_action_clarification",
+                message=final_message,
+                conversation_id=conversation.id,
+            )
+        return await _finalize_tool_outcome(
+            db,
+            user,
+            conversation,
+            message,
+            idempotency_key,
+            outcome,
+            intent="task_action_draft_complete",
+        )
+    if not has_pending and _is_bare_confirmation(message):
+        final_message = sanitize_assistant_response(
+            stored.get("_question") or "What detail should I use for that?"
+        )
+        # No pending_action_id: a draft is not a proposal (see above).
+        interaction = AIInteraction(
+            user_id=user.id,
+            conversation_id=conversation.id,
+            intent="task_action_clarification",
+            question=message,
+            response=final_message,
+            status="needs_detail",
+            idempotency_key=idempotency_key,
+        )
+        conversation.updated_at = datetime.now(timezone.utc)
+        db.add(interaction)
+        replayed = await _commit_chat_interaction(db, user.id, idempotency_key)
+        if replayed:
+            return replayed
+        return ChatResponse(
+            intent="task_action_clarification",
+            message=final_message,
+            conversation_id=conversation.id,
+        )
+    return None
+
+
+def _is_bare_confirmation(message: str) -> bool:
+    from app.ai.intent_router import _ACTION_CONFIRMATION
+
+    return bool(_ACTION_CONFIRMATION.fullmatch(message or ""))
+
+
+async def _finalize_tool_outcome(
+    db: AsyncSession,
+    user,
+    conversation,
+    message: str,
+    idempotency_key,
+    outcome: dict,
+    *,
+    intent: str,
+) -> ChatResponse:
+    """Persist one tool outcome turn and build its chat response."""
+    status = outcome.get("status")
+    pending_action_id = None
+    if outcome.get("pending_action_id"):
+        try:
+            pending_action_id = UUID(str(outcome["pending_action_id"]))
+        except ValueError:
+            pending_action_id = None
+    final_message = _action_response(outcome)
+    conversation.updated_at = datetime.now(timezone.utc)
+    interaction = AIInteraction(
+        user_id=user.id,
+        conversation_id=conversation.id,
+        intent=intent,
+        question=message,
+        response=final_message,
+        status=status,
+        tool_used=True,
+        tool_name=outcome.get("kind"),
+        pending_action_id=pending_action_id,
+        resolved_action_id=(
+            pending_action_id
+            if status not in ("awaiting_confirmation", "awaiting_selection")
+            else None
+        ),
+        resolved_action_status=(
+            status
+            if status not in ("awaiting_confirmation", "awaiting_selection")
+            else None
+        ),
+        idempotency_key=idempotency_key,
+    )
+    db.add(interaction)
+    replayed = await _commit_chat_interaction(db, user.id, idempotency_key)
+    if replayed:
+        return replayed
+    return ChatResponse(
+        intent=intent,
+        message=final_message,
+        conversation_id=conversation.id,
+        pending_action_id=(
+            action_service.opaque_action_reference(user.id, pending_action_id)
+            if pending_action_id
+            and status in ("awaiting_confirmation", "awaiting_selection")
+            else None
+        ),
+        pending_action_summary=outcome.get("summary"),
+        pending_action_kind=outcome.get("kind"),
+    )
 
 
 async def _applicable_pending_action(
@@ -661,6 +912,51 @@ async def _applicable_pending_action(
     if newest_ref is None and getattr(newest, "resolved_action_status", None) == "pending":
         newest_ref = getattr(newest, "resolved_action_id", None)
     return None, newest_ref is not None
+
+
+async def _stale_proposal_message(
+    db: AsyncSession, user_id: UUID, recent_turns: list
+) -> str:
+    """Explain a stale proposal, naming a user cancellation as one.
+
+    A bare "yes" after the user cancelled reads as indifference when the
+    reply claims the proposal merely stopped waiting. The extra lookup
+    runs only on this rare stale-confirmation path.
+    """
+    newest = recent_turns[-1]
+    ref = newest.pending_action_id
+    if ref is None and getattr(newest, "resolved_action_status", None) == "pending":
+        ref = getattr(newest, "resolved_action_id", None)
+    if ref is not None:
+        rows = list(
+            (
+                await db.execute(
+                    select(PendingAction).where(
+                        PendingAction.id == ref,
+                        PendingAction.user_id == user_id,
+                    )
+                )
+            ).scalars().all()
+            or []
+        )
+        row = rows[0] if rows else None
+        if row is not None and row.status in (
+            PendingActionStatus.REJECTED.value,
+            PendingActionStatus.CANCELLED.value,
+        ):
+            return (
+                "That proposal was cancelled. "
+                "Ask me to prepare it again if you still want the change."
+            )
+        if row is not None and row.status == PendingActionStatus.SUPERSEDED.value:
+            return (
+                "That proposal was revised — the updated one is still "
+                "waiting for confirmation."
+            )
+    return (
+        "That proposal is no longer waiting for confirmation. "
+        "Ask me to prepare it again if you still want the change."
+    )
 
 
 async def _lone_open_pending_action(
@@ -928,6 +1224,7 @@ async def _reply_pending_clarification(
     pending: PendingAction,
     message: str,
     idempotency_key,
+    question: str | None = None,
 ) -> ChatResponse:
     """Deterministic reply that keeps the proposal intact; no model call."""
     if pending.tool_name == action_service.SELECT_TASK_TOOL:
@@ -940,8 +1237,13 @@ async def _reply_pending_clarification(
         )
     else:
         summary = sanitize_assistant_response(pending.summary or "")
+        lead = (
+            f"{sanitize_assistant_response(question)} "
+            if question
+            else "I haven't changed anything yet. "
+        )
         final_message = (
-            "I haven't changed anything yet. "
+            lead
             + (f"{summary} " if summary else "")
             + "Reply Yes to confirm, No to cancel \u2014 or describe the "
             + "correction (for example: 'Move it to Friday at 5pm')."
@@ -1440,6 +1742,8 @@ async def _recover_text_action(
     coaching,
     allowed_tool_names: frozenset[str] | None = None,
     allow_tools: bool | None = None,
+    correction_pending=None,
+    correction_message: str | None = None,
 ) -> tuple[str, dict] | None:
     """Stage ONE action leaked as model text, or None when unsafe.
 
@@ -1467,16 +1771,27 @@ async def _recover_text_action(
         # The gate saw no action and the text never names the tool: an
         # example payload, not a proposal. Blocked downstream, not staged.
         return None
-    outcome = await action_service.handle_tool_call(
-        db,
-        user=user,
-        conversation_id=conversation_id,
-        tool_name=tool_name,
-        arguments=arguments if isinstance(arguments, dict) else {},
-        eligible=True,
-        force_confirmation=True,
-        request_message=coaching.action_request_message,
-    )
+    outcome = None
+    if correction_pending is not None and tool_name == correction_pending.tool_name:
+        outcome = await action_service.apply_correction(
+            db,
+            user,
+            correction_pending.id,
+            tool_name,
+            arguments if isinstance(arguments, dict) else {},
+            correction_message,
+        )
+    if outcome is None:
+        outcome = await action_service.handle_tool_call(
+            db,
+            user=user,
+            conversation_id=conversation_id,
+            tool_name=tool_name,
+            arguments=arguments if isinstance(arguments, dict) else {},
+            eligible=True,
+            force_confirmation=True,
+            request_message=coaching.action_request_message,
+        )
     return tool_name, outcome
 
 
@@ -1648,9 +1963,26 @@ async def _handle_chat_inner(
             # Re-propose below through the normal tool path; the old proposal
             # is superseded only when the new one is actually staged.
             correction_pending = applicable_pending
+        else:
+            # new_action / unrelated: an open clarification draft in this
+            # conversation may still own this turn. The visible proposal
+            # wins yes/no/cancel ties inside the draft handler.
+            draft = await _active_draft_action(db, user_id, conversation.id)
+            if draft is not None:
+                handled = await _handle_draft_message(
+                    db,
+                    user,
+                    conversation,
+                    draft,
+                    message,
+                    idempotency_key,
+                    has_pending=True,
+                )
+                if handled is not None:
+                    return handled
         # new_action / unrelated fall through to normal handling.
     elif latest_is_stale_proposal and _AMBIGUOUS_CONFIRMATION.match(message.strip()):
-        final_message = "That proposal is no longer waiting for confirmation. Ask me to prepare it again if you still want the change."
+        final_message = await _stale_proposal_message(db, user_id, recent_turns)
         interaction = AIInteraction(
             user_id=user_id,
             conversation_id=conversation.id,
@@ -1671,7 +2003,24 @@ async def _handle_chat_inner(
             message=final_message,
             conversation_id=conversation.id,
         )
+    if applicable_pending is None:
+        draft = await _active_draft_action(db, user_id, conversation.id)
+        if draft is not None:
+            handled = await _handle_draft_message(
+                db,
+                user,
+                conversation,
+                draft,
+                message,
+                idempotency_key,
+                has_pending=False,
+            )
+            if handled is not None:
+                return handled
 
+    from app.request_metrics import record_chat_timing
+
+    coaching_started_at = time.perf_counter()
     coaching = await assemble_coaching_context(
         db,
         user_id=user_id,
@@ -1683,6 +2032,9 @@ async def _handle_chat_inner(
         summary_cursor_id=getattr(
             conversation, "context_summary_through_interaction_id", None
         ),
+    )
+    record_chat_timing(
+        coaching_ms=(time.perf_counter() - coaching_started_at) * 1000
     )
     intent = coaching.intent
     status = "success"
@@ -1709,6 +2061,7 @@ async def _handle_chat_inner(
         if correction_pending.tool_name in tool_executor.SUPPORTED_TOOLS:
             allowed_tool_names = allowed_tool_names | {correction_pending.tool_name}
     try:
+        model_started_at = time.perf_counter()
         generated = await asyncio.to_thread(
             gemini.generate_chat_response_with_tools,
             coaching.system_prompt,
@@ -1717,6 +2070,9 @@ async def _handle_chat_inner(
             allow_tools=allow_tools,
             allowed_tool_names=allowed_tool_names,
             context_payload=coaching.context_payload,
+        )
+        record_chat_timing(
+            model_ms=(time.perf_counter() - model_started_at) * 1000
         )
         model_input_tokens = generated.get("input_tokens")
         model_output_tokens = generated.get("output_tokens")
@@ -1740,6 +2096,8 @@ async def _handle_chat_inner(
                 coaching,
                 allowed_tool_names,
                 allow_tools,
+                correction_pending,
+                message,
             )
             if recovered is None:
                 final_message = _safe_model_response(
@@ -1761,19 +2119,35 @@ async def _handle_chat_inner(
             arguments = tool_call.get("args")
             if not isinstance(arguments, dict):
                 arguments = {}
-            outcome = await action_service.handle_tool_call(
-                db,
-                user=user,
-                conversation_id=conversation.id,
-                tool_name=tool_name,
-                arguments=arguments,
-                eligible=(
-                    allow_tools
-                    and tool_name in allowed_tool_names
-                ),
-                force_confirmation=coaching.require_confirmation,
-                request_message=coaching.action_request_message,
-            )
+            outcome = None
+            if (
+                correction_pending is not None
+                and tool_name == correction_pending.tool_name
+            ):
+                # A correction merges into the open proposal so untouched
+                # fields survive; None falls through to fresh staging.
+                outcome = await action_service.apply_correction(
+                    db,
+                    user,
+                    correction_pending.id,
+                    tool_name,
+                    arguments,
+                    message,
+                )
+            if outcome is None:
+                outcome = await action_service.handle_tool_call(
+                    db,
+                    user=user,
+                    conversation_id=conversation.id,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    eligible=(
+                        allow_tools
+                        and tool_name in allowed_tool_names
+                    ),
+                    force_confirmation=coaching.require_confirmation,
+                    request_message=coaching.action_request_message,
+                )
         if outcome is not None:
             if outcome.get("status") in (
                 "awaiting_confirmation",
@@ -1797,15 +2171,27 @@ async def _handle_chat_inner(
         raise AIRequestError(failure, request_id) from error
 
     if correction_pending is not None and pending_action_id is None:
-        # No replacement was staged: keep the old proposal and say so.
+        # No replacement was staged: keep the old proposal and say so,
+        # threading the validator's specific question when there is one.
         return await _reply_pending_clarification(
-            db, user_id, conversation, correction_pending, message, idempotency_key
+            db, user_id, conversation, correction_pending, message, idempotency_key,
+            question=(
+                outcome.get("question")
+                if isinstance(outcome, dict)
+                else None
+            ),
         )
     superseded_action_id = None
-    if correction_pending is not None and pending_action_id is not None:
+    if (
+        correction_pending is not None
+        and pending_action_id is not None
+        # A no-op correction returns the same row: nothing to supersede.
+        and pending_action_id != correction_pending.id
+    ):
         await action_service.reject_pending_action(
             db, user, correction_pending.id, commit=False,
             outcome_extra={"superseded": True},
+            superseded=True,
         )
         superseded_action_id = correction_pending.id
 
@@ -1815,7 +2201,7 @@ async def _handle_chat_inner(
         conversation_id=conversation.id,
         pending_action_id=pending_action_id,
         resolved_action_id=superseded_action_id,
-        resolved_action_status="rejected" if superseded_action_id else None,
+        resolved_action_status="superseded" if superseded_action_id else None,
         intent=intent,
         question=message,
         response=final_message,
@@ -1835,6 +2221,7 @@ async def _handle_chat_inner(
         return replayed
     # Indexable conversations are picked up by the hourly maintenance
     # sweep; no dispatch here.
+    memory_sources = _filter_memory_sources(coaching, final_message, timezone_name)
     return ChatResponse(
         intent=intent,
         message=final_message,
@@ -1853,5 +2240,5 @@ async def _handle_chat_inner(
             else None
         ),
         resolved_action_status="rejected" if superseded_action_id else None,
-        memory_sources=coaching.memory_sources,
+        memory_sources=memory_sources,
     )

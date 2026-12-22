@@ -10,15 +10,18 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.ai.models import PendingAction, PendingActionStatus
+from app.ai.models import AIInteraction, PendingAction, PendingActionStatus
 from app.ai.safe_text import redact_internal_identifiers
 from app.ai.tool_executor import (
     AUTO_EXECUTE_TOOLS,
     CONFIRMATION_REQUIRED_TOOLS,
     ERROR_COPY,
+    _REMIND_CLAUSE,
     execute_tool,
     find_tasks_by_name,
+    merge_correction_arguments,
     needs_detail_question,
+    revalidation_arguments,
     validate_confirmation_tool,
 )
 from app.users.models import User
@@ -119,19 +122,18 @@ async def resolve_action_reference(
     return None
 
 
-def _error_outcome(
+def _draft_request(
     user: User,
     tool_name: str,
     arguments: dict,
     request_message: str | None,
     error: ValueError,
-) -> dict:
-    """Error outcome, or a date-clarification question when one applies.
+) -> tuple[list[str], dict, str] | None:
+    """Draft terms when a failure is really a missing detail, else None.
 
-    A time-without-date request is missing information, not a failure:
-    asking one specific question (with the extracted title and clock
-    echoed back) lets the follow-up complete the same proposal instead
-    of forcing the user to repeat everything.
+    A missing date or reminder time is missing information, not a
+    failure: the extracted values persist in a draft so the follow-up
+    completes the same proposal instead of forcing a repeat.
     """
     if getattr(error, "code", None) == "ambiguous_datetime":
         question = needs_detail_question(
@@ -140,16 +142,77 @@ def _error_outcome(
             request_message,
             user,
         )
-        if question is not None:
-            return {
-                "status": "needs_detail",
-                "question": question,
-                "kind": tool_name,
-            }
+        if question is None:
+            return None
+        partial = {
+            key: value
+            for key, value in (arguments or {}).items()
+            if key in ("title", "task_id", "task_name", "priority", "reminder_time")
+        }
+        if isinstance((arguments or {}).get("due_date"), str):
+            partial["_proposed_due"] = arguments["due_date"]
+        return ["due_date"], partial, question
+    if getattr(error, "code", None) in ("invalid_reminder", "reminder_after_deadline"):
+        if not request_message or not _REMIND_CLAUSE.search(request_message):
+            return None
+        partial = {
+            key: value
+            for key, value in (arguments or {}).items()
+            if key
+            in ("title", "task_id", "task_name", "priority", "due_date", "due_date_is_all_day")
+        }
+        if tool_name == "create_task" and not partial.get("title"):
+            return None
+        return (
+            ["reminder_time"],
+            partial,
+            "Please say when I should remind you.",
+        )
+    return None
+
+
+def _error_outcome(
+    user: User,
+    tool_name: str,
+    arguments: dict,
+    request_message: str | None,
+    error: ValueError,
+) -> dict:
     return {
         "status": "error",
         "error_code": getattr(error, "code", "invalid_request"),
         "reason": str(error),
+    }
+
+
+async def _error_or_draft_outcome(
+    db: AsyncSession,
+    user: User,
+    conversation_id: uuid.UUID,
+    tool_name: str,
+    arguments: dict,
+    request_message: str | None,
+    error: ValueError,
+) -> dict:
+    terms = _draft_request(user, tool_name, arguments, request_message, error)
+    if terms is None:
+        return _error_outcome(user, tool_name, arguments, request_message, error)
+    missing, partial, question = terms
+    draft = await stage_draft_action(
+        db,
+        user,
+        conversation_id,
+        tool_name=tool_name,
+        partial_args=partial,
+        missing=missing,
+        question=question,
+        request_message=request_message,
+    )
+    return {
+        "status": "needs_detail",
+        "question": question,
+        "kind": tool_name,
+        "_draft_action_id": str(draft.id),
     }
 
 
@@ -185,8 +248,9 @@ async def handle_tool_call(
                 conversation_id=conversation_id,
             )
         except ValueError as error:
-            return _error_outcome(
-                user, tool_name, arguments, request_message, error
+            return await _error_or_draft_outcome(
+                db, user, conversation_id, tool_name, arguments,
+                request_message, error,
             )
         if isinstance(validated, dict):
             if validated.get("status") == "ambiguous":
@@ -250,8 +314,9 @@ async def handle_tool_call(
             conversation_id=conversation_id,
         )
     except ValueError as error:
-        return _error_outcome(
-            user, tool_name, arguments, request_message, error
+        return await _error_or_draft_outcome(
+            db, user, conversation_id, tool_name, arguments,
+            request_message, error,
         )
     return outcome
 
@@ -285,6 +350,411 @@ async def expire_pending_action(db: AsyncSession, pending: PendingAction) -> Non
     pending.status = PendingActionStatus.EXPIRED.value
     pending.outcome = {"status": "expired"}
     await db.flush()
+
+
+async def stage_draft_action(
+    db: AsyncSession,
+    user: User,
+    conversation_id: uuid.UUID,
+    *,
+    tool_name: str,
+    partial_args: dict,
+    missing: list[str],
+    question: str,
+    request_message: str | None,
+) -> PendingAction:
+    """Persist a clarification draft; the caller commits with its interaction.
+
+    Drafts hold everything extracted so far plus the exact missing field,
+    so a short answer ("2 pm tomorrow") can complete them. Drafts carry
+    no fingerprint and status CLARIFYING, which no execution path
+    accepts: only completion promotes to PENDING, only cancellation ends
+    them early.
+    """
+    draft = PendingAction(
+        user_id=user.id,
+        conversation_id=conversation_id,
+        tool_name=tool_name,
+        summary=question[:300],
+        arguments={
+            **partial_args,
+            "_missing": list(missing),
+            "_request_message": request_message,
+            "_question": question,
+        },
+        action_fingerprint=None,
+        status=PendingActionStatus.CLARIFYING.value,
+        expires_at=datetime.now(timezone.utc) + PENDING_ACTION_TTL,
+    )
+    db.add(draft)
+    await db.flush()
+    return draft
+
+
+async def cancel_draft_action(
+    db: AsyncSession, user: User, draft_id: uuid.UUID, *, commit: bool = True
+) -> dict:
+    """Drop a draft; never executes. Cancellation is terminal and distinct."""
+    pending = (
+        await db.execute(
+            select(PendingAction)
+            .where(
+                PendingAction.id == draft_id,
+                PendingAction.user_id == user.id,
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if pending is None:
+        return {"status": "error", "error_code": "not_permitted", "retryable": False}
+    if pending.status != PendingActionStatus.CLARIFYING.value:
+        return {"status": pending.status, "already_resolved": True}
+    pending.status = PendingActionStatus.CANCELLED.value
+    pending.outcome = {"status": "cancelled", "scope": "draft"}
+    await db.flush()
+    if commit:
+        await db.commit()
+    # "rejected" reuses the honest nothing-changed wording: a draft was
+    # never confirmable, so dropping it changed nothing. The row keeps
+    # the distinct CANCELLED status; resolved_action_status="cancelled"
+    # is recorded by the caller.
+    return {
+        "status": "rejected",
+        "pending_action_id": str(pending.id),
+        "title": (pending.arguments or {}).get("title"),
+    }
+
+
+async def complete_draft_action(
+    db: AsyncSession,
+    user: User,
+    draft_id: uuid.UUID,
+    detail_message: str,
+    *,
+    now: datetime | None = None,
+    commit: bool = True,
+) -> dict:
+    """Apply a short answer to a draft and promote it to a ready proposal.
+
+    The missing field resolves deterministically (never by model
+    recall); the merged call re-validates fully, so completion cannot
+    smuggle in an unchecked value. Returns an awaiting_confirmation
+    outcome, a needs_detail re-prompt when the answer still lacks the
+    field, or an expired outcome for stale drafts.
+    """
+    from app.ai.datetime_parse import parse_natural_datetime
+
+    now = now or datetime.now(timezone.utc)
+    tz_name = getattr(user, "last_active_timezone", None) or "Africa/Lagos"
+    pending = (
+        await db.execute(
+            select(PendingAction)
+            .where(
+                PendingAction.id == draft_id,
+                PendingAction.user_id == user.id,
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if pending is None:
+        return {"status": "error", "error_code": "not_permitted", "retryable": False}
+    if pending.status != PendingActionStatus.CLARIFYING.value:
+        return {"status": pending.status, "already_resolved": True}
+    if pending.expires_at is not None and pending.expires_at <= now:
+        await expire_pending_action(db, pending)
+        if commit:
+            await db.commit()
+        return {"status": "expired"}
+    stored = pending.arguments or {}
+    missing = list(stored.get("_missing") or [])
+    if not missing:
+        return {"status": "error", "error_code": "invalid_request", "retryable": False}
+    merged = {
+        key: value for key, value in stored.items() if not key.startswith("_")
+    }
+    combined_message = " ".join(
+        part
+        for part in (stored.get("_request_message"), detail_message)
+        if part
+    )
+    field = missing[0]
+    if field == "due_date":
+        parsed = parse_natural_datetime(detail_message, tz_name, now)
+        if not parsed.has_date:
+            return {
+                "status": "needs_detail",
+                "question": stored.get("_question")
+                or "What date should I use for that?",
+                "kind": pending.tool_name,
+                "_draft_action_id": str(pending.id),
+            }
+        clock_source = stored.get("_proposed_due") or merged.get("due_date")
+        if parsed.has_time:
+            merged["due_date"] = parsed.value.isoformat()
+        elif isinstance(clock_source, str) and len(clock_source.strip()) > 10:
+            try:
+                clock = datetime.fromisoformat(clock_source.strip()[:19])
+            except ValueError:
+                return {
+                    "status": "needs_detail",
+                    "question": stored.get("_question")
+                    or "What date should I use for that?",
+                    "kind": pending.tool_name,
+                    "_draft_action_id": str(pending.id),
+                }
+            merged["due_date"] = parsed.value.replace(
+                hour=clock.hour, minute=clock.minute
+            ).isoformat()
+        else:
+            combined_parsed = parse_natural_datetime(
+                combined_message, tz_name, now
+            )
+            if combined_parsed.has_time and (
+                combined_parsed.value.date() == parsed.value.date()
+            ):
+                # The answer named the date; the clock comes from the
+                # original request ("I have the time as 2:00 PM").
+                merged["due_date"] = combined_parsed.value.isoformat()
+            else:
+                merged["due_date"] = parsed.value.date().isoformat()
+                merged["due_date_is_all_day"] = True
+    elif field == "reminder_time":
+        due_raw = merged.get("due_date")
+        due_date = None
+        if isinstance(due_raw, str):
+            try:
+                due_date = datetime.fromisoformat(due_raw.replace("Z", "+00:00"))
+            except ValueError:
+                due_date = None
+        base = due_date.date() if due_date is not None else None
+        parsed = parse_natural_datetime(
+            detail_message, tz_name, now, base_date=base
+        )
+        if not parsed.has_time:
+            return {
+                "status": "needs_detail",
+                "question": stored.get("_question")
+                or "Please say when I should remind you.",
+                "kind": pending.tool_name,
+                "_draft_action_id": str(pending.id),
+            }
+        merged["reminder_time"] = parsed.value.isoformat()
+    else:
+        return {"status": "error", "error_code": "invalid_request", "retryable": False}
+    merged = revalidation_arguments(pending.tool_name, merged, user)
+    try:
+        validated = await validate_confirmation_tool(
+            db,
+            user,
+            pending.tool_name,
+            merged,
+            request_message=combined_message,
+            now=now,
+            conversation_id=pending.conversation_id,
+        )
+    except ValueError as error:
+        return {
+            "status": "error",
+            "error_code": getattr(error, "code", "invalid_request"),
+            "reason": str(error),
+        }
+    if isinstance(validated, dict):
+        if validated.get("status") == "ambiguous":
+            return await _stage_selection(
+                db,
+                user,
+                pending.conversation_id,
+                original_tool=pending.tool_name,
+                original_args=merged,
+                request_message=combined_message,
+                pre_resolved=validated.get("_candidate_tasks"),
+            )
+        return validated
+    safe_arguments, summary = validated
+    fingerprint = _action_fingerprint(pending.tool_name, safe_arguments)
+    twin = await _find_open_fingerprint(
+        db, user.id, pending.conversation_id, fingerprint
+    )
+    if twin is not None and twin.id != pending.id:
+        pending.status = PendingActionStatus.SUPERSEDED.value
+        pending.outcome = {
+            "status": PendingActionStatus.SUPERSEDED.value,
+            "reason": "superseded: identical proposal already open",
+        }
+        await db.flush()
+        if commit:
+            await db.commit()
+        return {
+            "status": "awaiting_confirmation",
+            "pending_action_id": str(twin.id),
+            "summary": twin.summary,
+            "kind": pending.tool_name,
+        }
+    pending.status = PendingActionStatus.PENDING.value
+    pending.arguments = safe_arguments
+    pending.summary = summary
+    pending.action_fingerprint = fingerprint
+    pending.expires_at = now + PENDING_ACTION_TTL
+    pending.outcome = None
+    await db.flush()
+    if commit:
+        await db.commit()
+    return {
+        "status": "awaiting_confirmation",
+        "pending_action_id": str(pending.id),
+        "summary": summary,
+        "kind": pending.tool_name,
+    }
+
+
+async def apply_correction(
+    db: AsyncSession,
+    user: User,
+    pending_id: uuid.UUID,
+    tool_name: str,
+    arguments: dict,
+    correction_message: str | None,
+    *,
+    now: datetime | None = None,
+) -> dict | None:
+    """Merge one correction into the open proposal, or None to stage fresh.
+
+    None means there is nothing to merge into — a missing, resolved,
+    expired, or foreign row, a tool switch, or a selection prompt — and
+    the caller then stages the correction as a new proposal through the
+    normal path. Otherwise the merged arguments re-validate fully and
+    stage a replacement; the caller supersedes the old row, unless the
+    merge was a no-op returning the same row. A correction that fails
+    validation never corrupts the visible proposal: it returns
+    needs_detail or error, and the old proposal stays live.
+    """
+    now = now or datetime.now(timezone.utc)
+    if tool_name == SELECT_TASK_TOOL:
+        return None
+    pending = (
+        await db.execute(
+            select(PendingAction)
+            .where(
+                PendingAction.id == pending_id,
+                PendingAction.user_id == user.id,
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if (
+        pending is None
+        or pending.tool_name != tool_name
+        or pending.status != PendingActionStatus.PENDING.value
+        or (pending.expires_at is not None and pending.expires_at <= now)
+    ):
+        return None
+    staging_question = (
+        await db.execute(
+            select(AIInteraction.question)
+            .where(
+                AIInteraction.user_id == user.id,
+                AIInteraction.conversation_id == pending.conversation_id,
+                AIInteraction.pending_action_id == pending.id,
+            )
+            .order_by(AIInteraction.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    # The original request keeps carried fields honest: cue validation
+    # and the explicit-reminder rule read the combined text, so a stored
+    # value the correction never mentions still validates.
+    combined_message = " ".join(
+        part for part in (staging_question, correction_message) if part
+    )
+    merged = merge_correction_arguments(
+        pending.arguments,
+        arguments if isinstance(arguments, dict) else {},
+        correction_message or "",
+        user,
+        tool_name,
+        now=now,
+        original_message=staging_question,
+    )
+    revalid = revalidation_arguments(tool_name, merged, user)
+    try:
+        validated = await validate_confirmation_tool(
+            db,
+            user,
+            tool_name,
+            revalid,
+            request_message=combined_message or None,
+            now=now,
+            conversation_id=pending.conversation_id,
+        )
+    except ValueError as error:
+        terms = _draft_request(
+            user, tool_name, revalid, combined_message or None, error
+        )
+        if terms is None:
+            return _error_outcome(
+                user, tool_name, revalid, combined_message or None, error
+            )
+        _, _, question = terms
+        # No draft: the live proposal stays the anchor, and the service
+        # threads this question into its keep-the-old-proposal reply.
+        return {"status": "needs_detail", "question": question, "kind": tool_name}
+    if isinstance(validated, dict):
+        if validated.get("status") == "ambiguous":
+            return await _stage_selection(
+                db,
+                user,
+                pending.conversation_id,
+                original_tool=tool_name,
+                original_args=revalid,
+                request_message=combined_message or None,
+                pre_resolved=validated.get("_candidate_tasks"),
+            )
+        return validated
+    safe_arguments, summary = validated
+    fingerprint = _action_fingerprint(tool_name, safe_arguments)
+    if fingerprint is not None and fingerprint == pending.action_fingerprint:
+        return {
+            "status": "awaiting_confirmation",
+            "pending_action_id": str(pending.id),
+            "summary": pending.summary,
+            "kind": tool_name,
+        }
+    if fingerprint is not None:
+        twin = await _find_open_fingerprint(
+            db, user.id, pending.conversation_id, fingerprint
+        )
+        if twin is not None and twin.id != pending.id:
+            return {
+                "status": "awaiting_confirmation",
+                "pending_action_id": str(twin.id),
+                "summary": twin.summary,
+                "kind": tool_name,
+            }
+    try:
+        replacement = await stage_pending_action(
+            db, user, pending.conversation_id, tool_name, safe_arguments, summary
+        )
+    except IntegrityError:
+        # Lost a concurrent identical staging: the winner holds the open
+        # row, so roll back only this flush and return it.
+        await db.rollback()
+        twin = await _find_open_fingerprint(
+            db, user.id, pending.conversation_id, fingerprint or ""
+        )
+        if twin is None or twin.id == pending.id:
+            raise
+        return {
+            "status": "awaiting_confirmation",
+            "pending_action_id": str(twin.id),
+            "summary": twin.summary,
+            "kind": tool_name,
+        }
+    return {
+        "status": "awaiting_confirmation",
+        "pending_action_id": str(replacement.id),
+        "summary": replacement.summary,
+        "kind": tool_name,
+    }
 
 
 async def _stage_selection(
@@ -519,6 +989,7 @@ async def reject_pending_action(
     *,
     commit: bool = True,
     outcome_extra: dict | None = None,
+    superseded: bool = False,
 ) -> dict:
     result = await db.execute(
         select(PendingAction)
@@ -540,11 +1011,13 @@ async def reject_pending_action(
             await db.commit()
         return {"status": "expired", "reason": "This action expired; ask again."}
 
-    pending.status = PendingActionStatus.REJECTED.value
-    pending.outcome = {
-        "status": PendingActionStatus.REJECTED.value,
-        **(outcome_extra or {}),
-    }
+    terminal = (
+        PendingActionStatus.SUPERSEDED.value
+        if superseded
+        else PendingActionStatus.REJECTED.value
+    )
+    pending.status = terminal
+    pending.outcome = {"status": terminal, **(outcome_extra or {})}
     if commit:
         await db.commit()
     return {"status": "rejected"}

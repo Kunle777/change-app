@@ -36,6 +36,8 @@ class RequestMetrics:
     auth_total_ms: float = 0.0
     auth_verify_ms: float = 0.0
     jwks_lookup_ms: float = 0.0
+    chat_coaching_ms: float = 0.0
+    chat_model_ms: float = 0.0
     response_start_ms: float | None = None
     response_body_ms: float | None = None
 
@@ -99,6 +101,23 @@ def record_auth_timing(
     metrics.auth_total_ms += auth_total_ms
     metrics.auth_verify_ms += auth_verify_ms
     metrics.jwks_lookup_ms += jwks_lookup_ms
+
+
+def record_chat_timing(
+    *,
+    coaching_ms: float = 0.0,
+    model_ms: float = 0.0,
+) -> None:
+    """Split one chat turn into context assembly vs model generation.
+
+    On the unary chat endpoint, time-to-first-visible-text equals the
+    total: these fields show where that total goes instead.
+    """
+    metrics = current_request_metrics()
+    if metrics is None:
+        return
+    metrics.chat_coaching_ms += coaching_ms
+    metrics.chat_model_ms += model_ms
 
 
 class _CheckoutTimingMixin:
@@ -299,7 +318,8 @@ class RequestMetricsMiddleware:
                 "pool_checkouts=%d pool_checkout_ms=%.2f pool_checkout_max_ms=%.2f "
                 "pool_checkins=%d pool_connection_held_ms=%.2f "
                 "pool_connection_held_max_ms=%.2f auth_ms=%.2f "
-                "auth_verify_ms=%.2f jwks_lookup_ms=%.2f"
+                "auth_verify_ms=%.2f jwks_lookup_ms=%.2f "
+                "chat_coaching_ms=%.2f chat_model_ms=%.2f"
             )
             args = (
                 scope.get("method", "UNKNOWN"),
@@ -323,6 +343,8 @@ class RequestMetricsMiddleware:
                 metrics.auth_total_ms,
                 metrics.auth_verify_ms,
                 metrics.jwks_lookup_ms,
+                metrics.chat_coaching_ms,
+                metrics.chat_model_ms,
             )
             logger.info(message, *args)
             if total_ms > SLOW_REQUEST_MS:

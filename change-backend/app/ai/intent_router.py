@@ -182,7 +182,7 @@ _STOP_WORDS = frozenset(
 _REFERS_TO_TASK = re.compile(r"\b(this|that|the|my) (task|one|thing|project)\b", re.I)
 _ACTION_DETAILS_QUESTION = re.compile(
     r"\b(what (date|day|time)|when (should|would|do)|which (date|time|task|one)|"
-    r"what would you like me to|please (tell|choose|provide)|"
+    r"what would you like me to|please (tell|choose|provide|say when)|"
     r"what should i (set|move|change)|new date|new time)\b",
     re.I,
 )
@@ -294,7 +294,9 @@ def detect_intent(message: str) -> str:
 
 
 _FOLLOW_UP = re.compile(
-    r"^(and|but|so|what about|how about|why|what else|more|that|those|it|they|then|also)\b", re.I
+    r"^(and|but|so|what about|how about|why|what else|more|that|those|it|they|then|also|"
+    r"what did|what does|what do|what was|what were|when did|where|which|how did|how was|how do|how does|"
+    r"tell me more|show me)\b", re.I
 )
 
 

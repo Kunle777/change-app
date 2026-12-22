@@ -5,6 +5,7 @@ import { formatClock } from './chatFormat';
 /** Terminal statuses that close a proposal (no further action possible). */
 const TERMINAL_STATUSES = new Set([
   'created', 'updated', 'cancelled', 'completed', 'rejected', 'expired', 'stale', 'error',
+  'superseded',
 ]);
 
 const RESOLVED_CARD_LABEL: Record<string, string> = {
@@ -15,6 +16,8 @@ const RESOLVED_CARD_LABEL: Record<string, string> = {
   rejected: 'Not changed',
   expired: 'Expired — ask me again',
   stale: 'Out of date — ask me again',
+  superseded: 'Revised — see the updated proposal below',
+  clarifying: 'Waiting for details — reply above',
   error: "Couldn't complete — ask me again",
   invalid: 'No longer available — ask me again',
   resolved: 'Selected',
@@ -68,6 +71,10 @@ export function outcomeText(
       return retryable
         ? "I couldn't complete that yet. Please check the details and try confirming again."
         : "That action is no longer available. Ask me to prepare it again if you still want it.";
+    case 'superseded':
+      // The revised proposal below is the narration; a bubble here would
+      // read as a second, contradictory outcome.
+      return null;
     default:
       return null;
   }
@@ -128,17 +135,23 @@ export function pruneStaleLocalOnly(
  * Map a restored conversation to chat bubbles. Card state always derives
  * from the authoritative pending list; resolved proposals get the same
  * outcome bubble the live flow pushed, so history survives restoration.
+ *
+ * knownNarrated carries narration ids from already-loaded pages: a
+ * paged-older restore must not re-narrate a proposal whose outcome turn
+ * lives on a newer page.
  */
 export function mapConversationMessages(
   detail: ChatConversationDetail,
   pendingActions: PendingChatAction[],
   pendingFailed = false,
+  knownNarrated: readonly string[] = [],
 ): ChatMessage[] {
   const pendingById = new Map(pendingActions.map((action) => [action.id, action]));
   const narratedIds = new Set(
     detail.messages
       .map((turn) => turn.resolved_action_id)
-      .filter((id): id is string => !!id),
+      .filter((id): id is string => !!id)
+      .concat(knownNarrated),
   );
   const mapped: ChatMessage[] = [];
   for (const turn of detail.messages) {

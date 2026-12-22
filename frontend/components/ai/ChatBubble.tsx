@@ -42,7 +42,7 @@ function ChatBubble({ message, showAvatar, busy, speechState, onConfirm, onRejec
         >
           <Text style={{ color: '#FFFFFF', fontSize: 15, lineHeight: 21 }}>{message.text}</Text>
         </View>
-        <Text style={{ color: colors.textMuted, fontSize: 11, marginTop: 3, alignSelf: 'flex-end' }}>
+        <Text style={{ color: colors.textMuted, fontSize: 12, marginTop: 3, alignSelf: 'flex-end' }}>
           {message.timestamp}
         </Text>
       </View>
@@ -99,7 +99,7 @@ function ChatBubble({ message, showAvatar, busy, speechState, onConfirm, onRejec
           ) : null}
         </View>
         <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 3 }}>
-          <Text style={{ color: colors.textMuted, fontSize: 11 }}>{message.timestamp}</Text>
+          <Text style={{ color: colors.textMuted, fontSize: 12 }}>{message.timestamp}</Text>
           {!message.failed && displayText.trim() ? (
             <TouchableOpacity
               onPress={() => onSpeechToggle({ ...message, text: displayText })}

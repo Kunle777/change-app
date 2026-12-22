@@ -43,6 +43,15 @@ class PendingActionStatus(str, enum.Enum):
     REJECTED = "rejected"
     EXPIRED = "expired"
     STALE = "stale"
+    # Awaiting a missing detail (date, reminder time). Never executable:
+    # completion promotes to PENDING, cancellation ends as CANCELLED.
+    CLARIFYING = "clarifying"
+    # Explicitly dropped before ever becoming confirmable. Distinct from
+    # REJECTED, which answers a ready proposal.
+    CANCELLED = "cancelled"
+    # Replaced by a corrected proposal. Distinct from REJECTED: the user
+    # never declined it, so it must never render rejection wording.
+    SUPERSEDED = "superseded"
 
 
 class PendingAction(Base):

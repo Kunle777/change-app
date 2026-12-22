@@ -146,6 +146,19 @@ class PendingReplyClassifierTests(unittest.TestCase):
             ai_service._classify_pending_reply("Remind me at 5 instead"), "correct"
         )
         self.assertEqual(
+            ai_service._classify_pending_reply("Set the time to 2 pm"), "correct"
+        )
+        self.assertEqual(
+            ai_service._classify_pending_reply("Set the date to Friday"), "correct"
+        )
+        self.assertEqual(
+            ai_service._classify_pending_reply("Push the deadline to Monday"),
+            "correct",
+        )
+        self.assertEqual(
+            ai_service._classify_pending_reply("What time did you set?"), "clarify"
+        )
+        self.assertEqual(
             ai_service._classify_pending_reply("Add a task to call mum"), "new_action"
         )
         self.assertEqual(
@@ -307,11 +320,13 @@ class PendingFirstChatTests(unittest.IsolatedAsyncioTestCase):
         old = _pending_row(pending_id)
         user = SimpleNamespace(id=uuid.uuid4())
         db = FakeSession()
-        # Reads in order: open proposals, AI-processing access, duplicate
-        # proposal check (finds nothing, so the correction stages), then the
-        # supersede-reject of the old proposal.
+        # Reads in order: open proposals, AI-processing access, the
+        # correction-merge row fetch (scripted empty, so the correction
+        # stages fresh), duplicate proposal check (finds nothing, so the
+        # correction stages), then the supersede-reject of the old row.
         db.execute = AsyncMock(side_effect=[
             FakeResult([old]),
+            FakeResult(None),
             FakeResult(None),
             FakeResult(None),
             FakeResult(old),
@@ -353,10 +368,12 @@ class PendingFirstChatTests(unittest.IsolatedAsyncioTestCase):
                 entered.stop()
         # The pending create operation stayed eligible despite the
         # update-leaning wording, and the old proposal was superseded.
+        # Supersedes record a distinct status: the user never declined
+        # the old proposal, so it must never render rejection wording.
         self.assertIsNotNone(result.pending_action_id)
         self.assertEqual(result.pending_action_kind, "create_task")
-        self.assertEqual(old.status, "rejected")
-        self.assertEqual(old.outcome, {"status": "rejected", "superseded": True})
+        self.assertEqual(old.status, "superseded")
+        self.assertEqual(old.outcome, {"status": "superseded", "superseded": True})
         self.assertEqual(result.resolved_action_status, "rejected")
         self.assertEqual(
             result.resolved_action_id,
@@ -601,6 +618,56 @@ class BedtimeSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 request_message="Create a task for midnight on December 15.",
                 now=datetime(2026, 12, 14, 20, 0, tzinfo=timezone.utc),
             )
+
+
+class ExplicitReminderTests(unittest.IsolatedAsyncioTestCase):
+    """Explicit reminder times are never shifted, however worded."""
+
+    async def test_reminder_buried_in_sentence_is_not_shifted(self):
+        normalized, summary = await tool_executor.validate_confirmation_tool(
+            FakeSession(),
+            _user(),
+            "create_task",
+            {
+                "title": "call mum",
+                "due_date": "2026-12-23T14:00:00",
+                "reminder_time": "2026-12-23T14:00:00",
+            },
+            request_message="Remind me to call mum tomorrow at 2pm.",
+            now=datetime(2026, 12, 22, 6, 56, tzinfo=timezone.utc),
+        )
+        # 2 PM WAT is 13:00 UTC — kept exactly, with no 30-minute note.
+        self.assertEqual(normalized["reminder_time"], "2026-12-23T13:00:00+00:00")
+        self.assertNotIn("30 minutes before", summary)
+        self.assertIn("2:00 PM", summary)
+
+    async def test_plain_task_keeps_default_reminder(self):
+        normalized, summary = await tool_executor.validate_confirmation_tool(
+            FakeSession(),
+            _user(),
+            "create_task",
+            {"title": "call mum", "due_date": "2026-12-23T14:00:00"},
+            request_message="Create a task to call mum tomorrow at 2 PM.",
+            now=datetime(2026, 12, 22, 6, 56, tzinfo=timezone.utc),
+        )
+        self.assertEqual(normalized["reminder_time"], "2026-12-23T12:30:00+00:00")
+        self.assertIn("30 minutes before", summary)
+
+    async def test_echoed_reminder_without_request_is_still_defaulted(self):
+        normalized, summary = await tool_executor.validate_confirmation_tool(
+            FakeSession(),
+            _user(),
+            "create_task",
+            {
+                "title": "call mum",
+                "due_date": "2026-12-23T14:00:00",
+                "reminder_time": "2026-12-23T14:00:00",
+            },
+            request_message="Create a task to call mum tomorrow at 2 PM.",
+            now=datetime(2026, 12, 22, 6, 56, tzinfo=timezone.utc),
+        )
+        self.assertEqual(normalized["reminder_time"], "2026-12-23T12:30:00+00:00")
+        self.assertIn("30 minutes before", summary)
 
     async def test_dateless_midnight_asks_for_the_date(self):
         with self.assertRaisesRegex(ValueError, "calendar date"):

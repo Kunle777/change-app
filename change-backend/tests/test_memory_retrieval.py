@@ -92,3 +92,118 @@ class BrowseTests(unittest.TestCase):
         self.assertTrue(is_browse_query(query, parse_time_window(query, now=NOW, tz_name="Africa/Lagos")))
         query = "how was I feeling last week?"
         self.assertFalse(is_browse_query(query, parse_time_window(query, now=NOW, tz_name="Africa/Lagos")))
+
+
+class CitationTests(unittest.TestCase):
+    def _memories(self):
+        return [
+            RetrievedMemory("brain_dump", "a", "morning run notes", T0, 0.9),
+            RetrievedMemory("conversation_user", "b", "old chat about lunch", T0, 0.7),
+            RetrievedMemory("check_in", "c", "evening reflection", T0, 0.6),
+        ]
+
+    def test_cited_entries_keep_cards_and_others_drop(self):
+        from app.memory.retrieval import to_cited_sources
+
+        cards = to_cited_sources(
+            self._memories(), "Your run notes [1] mention it.", "Africa/Lagos"
+        )
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]["kind"], "Brain Dump")
+
+    def test_no_citations_means_no_cards(self):
+        from app.memory.retrieval import to_cited_sources
+
+        self.assertEqual(
+            to_cited_sources(self._memories(), "No entries helped here."),
+            [],
+        )
+
+    def test_out_of_range_and_malformed_citations_match_nothing(self):
+        from app.memory.retrieval import cited_source_keys
+
+        memories = self._memories()
+        self.assertEqual(cited_source_keys("See [9] and [x].", memories), set())
+        self.assertEqual(
+            cited_source_keys("Both [2] and [3] agree.", memories),
+            {("conversation_user", "b"), ("check_in", "c")},
+        )
+
+    def test_citing_one_chunk_keeps_its_source_card(self):
+        from app.memory.retrieval import to_cited_sources
+
+        memories = [
+            RetrievedMemory("brain_dump", "a", "part one", T0, 0.9),
+            RetrievedMemory("brain_dump", "a", "part two", T0, 0.85),
+        ]
+        cards = to_cited_sources(memories, "As part two [2] says.")
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]["kind"], "Brain Dump")
+
+    def test_prompt_instructs_citation(self):
+        from app.memory.retrieval import MEMORY_RULES
+
+        self.assertIn("cite it inline", MEMORY_RULES)
+
+    def test_source_kinds_distinguish_entry_types(self):
+        cards = to_sources(self._memories())
+        self.assertEqual(
+            [card["kind"] for card in cards],
+            ["Brain Dump", "Earlier conversation (your words)", "Check-in"],
+        )
+
+
+class PromptContentTests(unittest.TestCase):
+    def test_prompt_block_carries_numbered_entry_text(self):
+        memories = [
+            RetrievedMemory("brain_dump", "a", "morning run notes", T0, 0.9),
+            RetrievedMemory("check_in", "c", "evening reflection", T0, 0.6),
+        ]
+        result = RetrievalResult("found", memories, mode="vector")
+        block = memory_prompt_section(result, tz_name="Africa/Lagos", now=NOW)
+        self.assertIn('"morning run notes"', block)
+        self.assertIn("[1] Brain Dump", block)
+        self.assertIn("[2] Check-in", block)
+
+    def test_empty_results_say_so_instead_of_guessing(self):
+        result = RetrievalResult("none_found", [], mode="vector")
+        block = memory_prompt_section(result, tz_name="Africa/Lagos", now=NOW)
+        self.assertIn("could not find anything", block)
+
+
+class SourceFilterTests(unittest.TestCase):
+    def test_vector_sources_follow_citations(self):
+        from app.ai.service import _filter_memory_sources
+
+        memories = [
+            RetrievedMemory("brain_dump", "a", "morning run notes", T0, 0.9),
+            RetrievedMemory("conversation_user", "b", "old chat", T0, 0.7),
+        ]
+        coaching = SimpleNamespace(
+            memory_sources=to_sources(memories),
+            memory=RetrievalResult("found", memories, mode="vector"),
+        )
+        kept = _filter_memory_sources(
+            coaching, "Your run notes [1] mention it.", "Africa/Lagos"
+        )
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["kind"], "Brain Dump")
+        dropped = _filter_memory_sources(
+            coaching, "Nothing relevant found.", "Africa/Lagos"
+        )
+        self.assertEqual(dropped, [])
+
+    def test_browse_sources_are_kept_whole(self):
+        from app.ai.service import _filter_memory_sources
+
+        memories = [
+            RetrievedMemory("brain_dump", "a", "morning run notes", T0, None),
+        ]
+        coaching = SimpleNamespace(
+            memory_sources=to_sources(memories),
+            memory=RetrievalResult("found", memories, mode="browse"),
+        )
+        kept = _filter_memory_sources(
+            coaching, "Here are your entries.", "Africa/Lagos"
+        )
+        self.assertEqual(len(kept), 1)

@@ -11,6 +11,9 @@ export function speakableText(raw: string): string {
     .replace(/`([^`]*)`/g, '$1')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    // Memory citations ([1], [2]) point at the on-screen source cards;
+    // spoken replies drop the markers and keep the words.
+    .replace(/\[(\d{1,3})\]/g, '')
     .replace(/^#{1,6}\s+/gm, '')
     .replace(/^\s*>\s?/gm, '')
     .replace(/^\s*[-*•]\s+/gm, '')

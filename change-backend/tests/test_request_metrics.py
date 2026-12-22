@@ -27,6 +27,7 @@ from app.request_metrics import (  # noqa: E402
     RequestMetricsMiddleware,
     instrument_engine,
     record_auth_timing,
+    record_chat_timing,
 )
 
 
@@ -145,6 +146,26 @@ class RequestMetricsTests(unittest.IsolatedAsyncioTestCase):
         }
         await app(scope, receive, send)
         return messages
+
+    async def test_chat_stage_timing_is_logged_per_request(self):
+        async def route(request):
+            record_chat_timing(coaching_ms=12.5, model_ms=3450.25)
+            return StreamingResponse(
+                iter([b"done"]), media_type="text/plain"
+            )
+
+        app = RequestMetricsMiddleware(
+            Starlette(routes=[Route("/items/{item_id}", route)])
+        )
+        with self.assertLogs("change_backend", level="INFO") as captured:
+            await self._request(app)
+
+        log = "\n".join(captured.output)
+        self.assertIn("chat_coaching_ms=12.50", log)
+        self.assertIn("chat_model_ms=3450.25", log)
+
+    def test_chat_timing_is_a_noop_without_request_metrics(self):
+        record_chat_timing(coaching_ms=1.0, model_ms=2.0)
 
     async def test_sqlalchemy_counts_flush_and_pool_activity_across_middleware_task(
         self,

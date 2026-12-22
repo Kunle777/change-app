@@ -39,6 +39,12 @@ describe('speakableText', () => {
   it('returns empty for whitespace only', () => {
     expect(speakableText('   \n  ')).toBe('');
   });
+
+  it('drops memory citation markers but keeps the words', () => {
+    expect(speakableText('Your run notes [1] mention it.')).toBe(
+      'Your run notes mention it.',
+    );
+  });
 });
 
 describe('chunkSpeakableText', () => {

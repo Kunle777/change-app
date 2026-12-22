@@ -93,6 +93,7 @@ export default function AIScreen() {
   const atBottomRef = useRef(true);
   const forceScrollRef = useRef(true);
   const [showLatestPill, setShowLatestPill] = useState(false);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [hasOlderMessages, setHasOlderMessages] = useState(false);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [olderMessagesError, setOlderMessagesError] = useState(false);
@@ -422,6 +423,26 @@ export default function AIScreen() {
   }, []);
 
   useEffect(() => {
+    // The keyboard shrinks the list without changing messages: re-pin
+    // pinned readers so the latest message is never clipped, and track
+    // visibility so the composer drops its home-indicator padding (dead
+    // space) while the keyboard is open.
+    const show = Keyboard.addListener('keyboardDidShow', () => {
+      setKeyboardOpen(true);
+      if (atBottomRef.current) {
+        requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
+      }
+    });
+    const hide = Keyboard.addListener('keyboardDidHide', () => {
+      setKeyboardOpen(false);
+    });
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+  }, []);
+
+  useEffect(() => {
     const force = forceScrollRef.current;
     forceScrollRef.current = false;
     const grew = messages.length > messageCountRef.current;
@@ -561,11 +582,20 @@ export default function AIScreen() {
             : undefined,
         });
         if (result.resolved_action_id && result.resolved_action_status) {
-          setMessages((prev) => prev.map((item) => (
-            item.role === 'ai' && item.pendingActionId === result.resolved_action_id
+          setMessages((prev) => prev.map((item) => {
+            if (item.id === aiBubble.id) {
+              // Stamp the narrating bubble so paged-older restores know
+              // this outcome was already shown.
+              return {
+                ...item,
+                resolvedActionId: result.resolved_action_id,
+                resolvedActionStatus: result.resolved_action_status,
+              };
+            }
+            return item.role === 'ai' && item.pendingActionId === result.resolved_action_id
               ? { ...item, pendingActionStatus: result.resolved_action_status }
-              : item
-          )));
+              : item;
+          }));
           syncChatReminder(
             result.resolved_action_status,
             result.resolved_task_id,
@@ -652,6 +682,8 @@ export default function AIScreen() {
         role: 'ai',
         text: outcomeText(result.status, result.title ?? null, result.retryable)
           ?? "That couldn't be completed. Please try again.",
+        resolvedActionId: message.pendingActionId,
+        resolvedActionStatus: displayedStatus,
       });
     } catch (error) {
       console.log('Pending action failed:', error);
@@ -767,10 +799,14 @@ export default function AIScreen() {
 
       const pendingFailed = pendingResult.status === 'rejected';
       if (pendingFailed) console.warn('Earlier conversation action statuses could not load.');
+      const knownNarrated = messages
+        .map((item) => item.resolvedActionId)
+        .filter((id): id is string => !!id);
       const olderMessages = mapConversationMessages(
         detailResult.value,
         pendingFailed ? [] : pendingResult.value,
         pendingFailed,
+        knownNarrated,
       );
       const currentIds = new Set(messages.map((item) => item.id));
       const freshOlderMessages = olderMessages.filter((item) => !currentIds.has(item.id));
@@ -974,7 +1010,7 @@ export default function AIScreen() {
                 {loadingOlderMessages ? (
                   <ActivityIndicator size="small" color={colors.primary} />
                 ) : (
-                  <Text style={{ color: olderMessagesError ? colors.danger : colors.textMuted, fontSize: 12 }}>
+                  <Text style={{ color: olderMessagesError ? colors.danger : colors.textMuted, fontSize: 13 }}>
                     {olderMessagesError ? 'Tap to retry loading earlier messages' : 'Scroll to the top for earlier messages'}
                   </Text>
                 )}
@@ -1031,7 +1067,7 @@ export default function AIScreen() {
             alignItems: 'flex-end',
             paddingHorizontal: 12,
             paddingTop: 8,
-            paddingBottom: Math.max(insets.bottom, 10),
+            paddingBottom: keyboardOpen ? 10 : Math.max(insets.bottom, 10),
             backgroundColor: colors.surface,
             borderTopWidth: listening || voiceHint ? 0 : 1,
             borderTopColor: colors.border,
@@ -1097,14 +1133,15 @@ export default function AIScreen() {
         </View>
       </KeyboardAvoidingView>
 
-      {showLatestPill && !restoring && messages.length > 0 && (
+      {showLatestPill && !restoring && !keyboardOpen && messages.length > 0 && (
         <TouchableOpacity
           onPress={jumpToLatest}
           accessibilityRole="button"
           accessibilityLabel="Jump to latest message"
           style={{
             position: 'absolute',
-            bottom: insets.bottom + 116,
+            // The evening chip sits above the composer when idle; clear it.
+            bottom: insets.bottom + (!sending ? 160 : 116),
             alignSelf: 'center',
             flexDirection: 'row',
             alignItems: 'center',

@@ -185,6 +185,7 @@ REMINDER_DEFAULT_ADVANCE = timedelta(minutes=30)
 
 # Reminder-default matrix (audited; keep this comment true):
 # - Chat create, timed deadline, no explicit reminder ............ 30-min default
+# - Chat, timed deadline, remind-clause time, model silent ...... that time (inferred)
 # - Chat create, timed deadline, reminder declined ............... none (declined)
 # - Chat create, date-only or unscheduled ........................ none, never timed
 # - Chat update, deadline change on a reminder-less task ......... 30-min default
@@ -204,10 +205,57 @@ _REMINDER_DECLINE_CUE = re.compile(
     r"turn off reminders?|disable reminders?|no need for (a )?reminders?)\b",
     re.I,
 )
-_REMINDER_REQUEST_CUE = re.compile(
-    r"\bremind\w*\s+(me\s+)?(at|by|on|before)\b",
-    re.I,
-)
+def _is_explicit_reminder_time(
+    text: str, reminder_utc: datetime, user: User
+) -> bool:
+    """True when the message states this reminder time in a remind clause.
+
+    "Remind me to call mum tomorrow at 2pm" names 2 PM explicitly even
+    though words sit between "remind" and "at", so adjacency matching
+    is not enough: the reminder's wall clock must equal a clock the
+    user put in reminder wording.
+    """
+    try:
+        mentions = _clock_mentions(text)
+    except ActionValidationError:
+        return False
+    targets = [(h, mi) for h, mi, in_remind in mentions if in_remind]
+    if not targets:
+        return False
+    local = reminder_utc.astimezone(_user_timezone(user))
+    return (local.hour, local.minute) in targets
+
+
+def _infer_explicit_reminder(
+    due_utc: datetime,
+    text: str,
+    user: User,
+) -> datetime | None:
+    """Explicit reminder from remind-clause clocks when the model sent none.
+
+    "Remind me to call mum tomorrow at 2pm" names 2 PM explicitly: when
+    the model omits reminder_time, the single distinct remind-clause
+    clock on the deadline's date is the reminder — never the 30-minute
+    default. None when absent, ambiguous, after the deadline, or past,
+    in which case the default machinery below decides.
+    """
+    try:
+        mentions = _clock_mentions(text)
+    except ActionValidationError:
+        return None
+    clocks = {(hour, minute) for hour, minute, in_remind in mentions if in_remind}
+    if len(clocks) != 1:
+        return None
+    hour, minute = next(iter(clocks))
+    zone = _user_timezone(user)
+    candidate = datetime.combine(
+        due_utc.astimezone(zone).date(), time(hour, minute), tzinfo=zone
+    ).astimezone(timezone.utc)
+    if candidate > due_utc:
+        return None
+    if candidate <= datetime.now(timezone.utc):
+        return None
+    return candidate
 
 
 def _apply_reminder_default(
@@ -216,6 +264,7 @@ def _apply_reminder_default(
     model_reminder_utc: datetime | None,
     message: str | None,
     now: datetime,
+    user: User,
 ) -> tuple[datetime | None, str | None]:
     """Deterministic 30-minute reminder default. Returns (reminder, note).
 
@@ -229,12 +278,17 @@ def _apply_reminder_default(
     if _REMINDER_DECLINE_CUE.search(text):
         return None, "declined"
     if model_reminder_utc is not None:
-        if model_reminder_utc == due_utc and not _REMINDER_REQUEST_CUE.search(text):
+        if model_reminder_utc == due_utc and not _is_explicit_reminder_time(
+            text, model_reminder_utc, user
+        ):
             candidate = due_utc - REMINDER_DEFAULT_ADVANCE
             if candidate <= now:
                 return None, "too-close"
             return candidate, "echo-default"
         return model_reminder_utc, None
+    inferred = _infer_explicit_reminder(due_utc, text, user)
+    if inferred is not None:
+        return inferred, None
     candidate = due_utc - REMINDER_DEFAULT_ADVANCE
     if candidate <= now:
         return None, "too-close"
@@ -249,6 +303,245 @@ def _reminder_note_suffix(note: str | None) -> str:
     if note in ("default", "echo-default"):
         return " (30 minutes before the deadline)"
     return ""
+
+
+_CORRECTION_UNSCHEDULE = re.compile(
+    r"\b(no deadline|no due date|remove the (deadline|due date|date)|"
+    r"unscheduled|without a (deadline|due date|date)|"
+    r"clear the (deadline|due date|date))\b",
+    re.I,
+)
+_CORRECTION_ALL_DAY = re.compile(r"\ball[\s-]?day\b", re.I)
+
+
+def _split_stored_datetime(
+    raw: object, zone: ZoneInfo
+) -> tuple[date | None, time | None]:
+    """(date, clock) halves of a stored due value in the user's timezone.
+
+    Clock is None when date-only. Stored instants are UTC; splitting
+    them unconverted would shift dates and clocks near midnight.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None, None
+    text = raw.strip()
+    if len(text) == 10:
+        try:
+            return date.fromisoformat(text), None
+        except ValueError:
+            return None, None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None, None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=zone)
+    local = parsed.astimezone(zone)
+    return local.date(), local.time().replace(tzinfo=None)
+
+
+def _stored_reminder_is_stale_default(
+    stored: dict,
+    merged_due_raw: object,
+    original_message: str | None,
+    user: User,
+) -> bool:
+    """True when the stored reminder is a system default the due outgrew.
+
+    Only values the system derived (exactly due − 30 minutes, never
+    named in the original request) recompute against the new deadline;
+    anything the user chose stays verbatim. Without the original
+    message, explicitness is unprovable, so the reminder stands.
+    """
+    if not original_message:
+        return False
+    try:
+        stored_reminder = datetime.fromisoformat(
+            str(stored.get("reminder_time") or "").strip().replace("Z", "+00:00")
+        )
+        stored_due = datetime.fromisoformat(
+            str(stored.get("due_date") or "").strip().replace("Z", "+00:00")
+        )
+    except ValueError:
+        return False
+    if stored_reminder.tzinfo is None or stored_due.tzinfo is None:
+        return False
+    if stored_reminder != stored_due - REMINDER_DEFAULT_ADVANCE:
+        return False
+    if isinstance(merged_due_raw, str) and merged_due_raw.strip():
+        try:
+            merged_due = datetime.fromisoformat(
+                merged_due_raw.strip().replace("Z", "+00:00")
+            )
+        except ValueError:
+            return False
+        if merged_due.tzinfo is None:
+            merged_due = merged_due.replace(tzinfo=_user_timezone(user))
+        if merged_due.astimezone(timezone.utc) == stored_due.astimezone(timezone.utc):
+            return False
+    if _is_explicit_reminder_time(original_message, stored_reminder, user):
+        return False
+    return True
+
+
+def merge_correction_arguments(
+    stored_args: dict | None,
+    new_args: dict | None,
+    message: str,
+    user: User,
+    tool_name: str,
+    *,
+    now: datetime | None = None,
+    original_message: str | None = None,
+) -> dict:
+    """Merge one correction turn into the open proposal's arguments.
+
+    The stored proposal wins every field the correction does not touch:
+    the title, selectors, priority, and reminder survive untouched, so a
+    correction can never silently reset them. The one exception is a
+    system-derived 30-minute default whose deadline moved: it recomputes
+    against the new deadline instead of lingering stale. Temporal halves
+    splice independently — a date-only change keeps the stored clock, a
+    time-only change keeps the stored date — with the model's values
+    first, deterministic text extraction as backstop, and the stored
+    halves last, except that one absolute clock in the correction text
+    beats a contradicting model or stored clock. Selection prompts
+    never merge; delete/complete corrections only swap the task
+    reference.
+    """
+    from app.ai.datetime_parse import parse_natural_datetime
+
+    stored = {
+        key: value
+        for key, value in (stored_args or {}).items()
+        if not key.startswith("_")
+    }
+    new = {
+        key: value
+        for key, value in (new_args or {}).items()
+        if value is not None and (not isinstance(value, str) or value.strip())
+    }
+    if tool_name in ("delete_task", "complete_task"):
+        merged = (
+            {"task_id": stored["task_id"]} if stored.get("task_id") else {}
+        )
+        if "task_id" in new:
+            return {"task_id": new["task_id"]}
+        if "task_name" in new:
+            return {"task_name": new["task_name"]}
+        if stored.get("task_name"):
+            merged["task_name"] = stored["task_name"]
+        return merged
+    merged = dict(stored)
+    for key in ("title", "task_name", "priority"):
+        if key in new:
+            merged[key] = new[key]
+    if "task_id" in new:
+        merged["task_id"] = new["task_id"]
+        merged.pop("task_name", None)
+    elif "task_name" in new:
+        merged.pop("task_id", None)
+    text = message or ""
+    zone = _user_timezone(user)
+    stored_date, stored_clock = _split_stored_datetime(stored.get("due_date"), zone)
+    if stored.get("due_date_is_all_day"):
+        # All-day dues store a 23:59 placeholder; it is not a real clock.
+        stored_clock = None
+    model_due_raw = new.get("due_date")
+    model_date, model_clock = (
+        _split_stored_datetime(model_due_raw, zone)
+        if isinstance(model_due_raw, str)
+        else (None, None)
+    )
+    tz_name = getattr(user, "last_active_timezone", None) or "Africa/Lagos"
+    try:
+        parsed = parse_natural_datetime(
+            text, tz_name, now, base_date=stored_date
+        )
+    except (ValueError, TypeError):
+        parsed = None
+    if _CORRECTION_UNSCHEDULE.search(text):
+        merged.pop("due_date", None)
+        merged.pop("due_date_is_all_day", None)
+    else:
+        all_day = bool(_CORRECTION_ALL_DAY.search(text))
+        target_date = model_date
+        if target_date is None and parsed is not None and parsed.has_date:
+            target_date = parsed.value.date()
+        if target_date is None:
+            target_date = stored_date
+        try:
+            due_clocks = {
+                (hour, minute)
+                for hour, minute, in_remind in _clock_mentions(text)
+                if not in_remind
+            }
+        except ActionValidationError:
+            due_clocks = set()
+        if all_day:
+            target_clock = None
+        elif len(due_clocks) == 1:
+            # One absolute clock in the correction text is truth: it beats
+            # a contradicting model value and a stale stored clock alike.
+            # (Dates keep model-first: the parser cannot read modifiers
+            # like "next Friday", but clocks have no modifiers.)
+            hour, minute = next(iter(due_clocks))
+            target_clock = time(hour, minute)
+        elif model_clock is not None:
+            target_clock = model_clock
+        else:
+            # A date-only change keeps the stored clock; without one,
+            # date-only stands.
+            target_clock = stored_clock
+        if target_date is None:
+            # Time cues without any date stay unresolved: omitting due_date
+            # lets validation ask for the date instead of guessing one.
+            merged.pop("due_date", None)
+            merged.pop("due_date_is_all_day", None)
+        elif target_clock is None:
+            merged["due_date"] = target_date.isoformat()
+            merged["due_date_is_all_day"] = True
+        else:
+            merged["due_date"] = datetime.combine(
+                target_date, target_clock
+            ).isoformat()
+            merged.pop("due_date_is_all_day", None)
+    if _REMINDER_DECLINE_CUE.search(text.replace("\u2019", "'")):
+        merged.pop("reminder_time", None)
+    else:
+        try:
+            mentions = _clock_mentions(text)
+        except ActionValidationError:
+            mentions = []
+        reminder_targeted = any(in_remind for _, _, in_remind in mentions)
+        if "reminder_time" in new:
+            merged["reminder_time"] = new["reminder_time"]
+        elif reminder_targeted:
+            # One remind-clause clock anchors to the (possibly just
+            # moved) deadline's date; anything ambiguous keeps stored.
+            remind_clocks = {
+                (hour, minute)
+                for hour, minute, in_remind in mentions
+                if in_remind
+            }
+            merged_due_date, _ = _split_stored_datetime(
+                merged.get("due_date"), zone
+            )
+            anchor = merged_due_date or stored_date
+            if len(remind_clocks) == 1 and anchor is not None:
+                hour, minute = next(iter(remind_clocks))
+                merged["reminder_time"] = datetime.combine(
+                    anchor, time(hour, minute)
+                ).isoformat()
+        elif _stored_reminder_is_stale_default(
+            stored, merged.get("due_date"), original_message, user
+        ):
+            # A system-derived default recomputes against the new
+            # deadline during validation; anything user-chosen stands.
+            merged.pop("reminder_time", None)
+        # Otherwise the stored reminder (or its absence) stands: a
+        # correction that never mentions reminders keeps them verbatim.
+    return merged
 
 
 # Reference-only task mentions ("it", "that task", "the first one").
@@ -582,6 +875,13 @@ def _validate_requested_clock(raw: object, user: User, message: str | None) -> N
     pool = [(h, mi) for h, mi, in_remind in mentions if not in_remind]
     if not pool:
         pool = [(h, mi) for h, mi, _ in mentions]
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        # A named time with no date asks for the date (as dates without
+        # a due already do) instead of failing outright.
+        raise ActionValidationError(
+            "ambiguous_datetime",
+            "Please specify the calendar date as well as the time",
+        )
     parsed = _parse_due_date(raw, user)
     local = parsed.astimezone(_user_timezone(user)) if parsed is not None else None
     if local is None or (local.hour, local.minute) not in pool:
@@ -700,8 +1000,6 @@ def needs_detail_question(
         return None
     if _DATE_CUE.search(message):
         return None
-    if "due_date" not in arguments:
-        return None
     # A clock must be echoable from the message or the model's proposal;
     # otherwise there is no partial detail worth preserving.
     clock = _echo_clock(message, user, arguments.get("due_date"))
@@ -745,6 +1043,32 @@ def _parse_priority(raw: object, *, default: str | None = None) -> PriorityEnum 
         raise ActionValidationError(
             "invalid_request", "priority must be low, medium, or high"
         ) from error
+
+
+def revalidation_arguments(
+    tool_name: str, merged: dict | None, user: User
+) -> dict:
+    """Merged arguments in the shape validate_confirmation_tool accepts.
+
+    Stored safe-arguments carry normalized-only keys (due_date_is_all_day,
+    _expected_state) that fresh validation rejects; strip them, preserving
+    all-day intent as a date-only due_date first so the validator
+    re-derives the same flag.
+    """
+    cleaned = {
+        key: value for key, value in (merged or {}).items()
+        if not key.startswith("_")
+    }
+    if tool_name == "create_task":
+        return cleaned
+    all_day = cleaned.pop("due_date_is_all_day", None)
+    if all_day and isinstance(cleaned.get("due_date"), str):
+        local_date, _ = _split_stored_datetime(
+            cleaned["due_date"], _user_timezone(user)
+        )
+        if local_date is not None:
+            cleaned["due_date"] = local_date.isoformat()
+    return cleaned
 
 
 def _check_argument_keys(arguments: dict, allowed: set[str]) -> None:
@@ -880,7 +1204,7 @@ async def validate_confirmation_tool(
                 )
                 due_for_default = parsed_due_date if parsed_due_date is not None else bound
                 reminder, reminder_note = _apply_reminder_default(
-                    due_for_default, False, model_reminder, request_message, now
+                    due_for_default, False, model_reminder, request_message, now, user
                 )
             if reminder is not None:
                 normalized["reminder_time"] = reminder.isoformat()
@@ -909,6 +1233,7 @@ async def validate_confirmation_tool(
                 None,
                 request_message,
                 now,
+                user,
             )
             if reminder is not None:
                 normalized["reminder_time"] = reminder.isoformat()
@@ -1044,6 +1369,7 @@ async def validate_confirmation_tool(
                 model_reminder,
                 request_message,
                 now,
+                user,
             )
         if reminder is not None:
             normalized["reminder_time"] = reminder.isoformat()
@@ -1103,7 +1429,7 @@ async def execute_tool(
                     and len(arguments["due_date"].strip()) == 10
                 )
             reminder, reminder_note = _apply_reminder_default(
-                due_date, all_day, model_reminder, request_message, now
+                due_date, all_day, model_reminder, request_message, now, user
             )
         priority = _parse_priority(arguments.get("priority"), default="medium")
         task = await task_service.create_task(

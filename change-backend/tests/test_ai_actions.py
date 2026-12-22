@@ -817,9 +817,11 @@ class AIActionTests(unittest.IsolatedAsyncioTestCase):
         latest = SimpleNamespace(pending_action_id=pending_id)
         db = FakeSession()
         # Turn linkage sees the confirmed row; the fallback query filters
-        # to still-pending rows, so it finds nothing to resurrect.
+        # to still-pending rows, so it finds nothing to resurrect. The
+        # stale-message lookup then finds no row to name as cancelled.
         db.execute = AsyncMock(side_effect=[
             FakeResult([_pending_row(pending_id, status="confirmed")]),
+            FakeResult([]),
             FakeResult([]),
         ])
         user = SimpleNamespace(id=uuid.uuid4())
@@ -1801,6 +1803,13 @@ class ReminderToolTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("30 minutes before", SYSTEM_PROMPT)
         self.assertIn("Never claim a notification was delivered", SYSTEM_PROMPT)
+
+    def test_prompt_states_recency_and_evidence_rules(self):
+        from app.ai.prompt_builder import SYSTEM_PROMPT
+
+        self.assertIn("current message overrides older context", SYSTEM_PROMPT)
+        self.assertIn("Answer the question actually asked", SYSTEM_PROMPT)
+        self.assertIn("Praise only what the evidence supports", SYSTEM_PROMPT)
 
 
 class CreationClarificationTests(unittest.IsolatedAsyncioTestCase):
