@@ -1,8 +1,10 @@
-# Elvyn — Make Progress Personal
+# ELVYN — Make Progress Personal
 
-Elvyn is a personal productivity and AI coaching companion for Android. It combines task management, frictionless Brain Dump capture, mood-aware check-ins, an activity streak, conversational memory, and a task-grounded AI coach with voice responses — built around one principle: **calm over crowded, action over administration, no shame.**
+ELVYN is an AI-powered personal productivity and progress coach. It helps people organize their responsibilities, understand their patterns, reflect on their progress, and take meaningful action — through conversation, not configuration.
 
-Elvyn is currently a personal daily driver distributed as an internal Android preview. It is not published to any app store.
+It is more than a conventional chatbot or task manager. Tasks, Brain Dumps, check-ins, memory, and voice form one loop: capture anything in seconds, let ELVYN ground its coaching in your actual records, and act on structured proposals you confirm before anything changes.
+
+Elvyn addresses four recurring problems: forgetting commitments, never checking in with yourself, procrastinating on hard tasks, and disorganized capture. Its product philosophy is **calm over crowded, action over administration, no shame**: unscheduled tasks are first-class citizens, streaks and check-ins are neutral information, and nothing the AI suggests happens without your confirmation.
 
 *Built by AbdulRazaq (KunleTech).*
 
@@ -22,43 +24,48 @@ Scan the QR code to access the build:
 
 > The preview APK talks to the hosted Railway backend. No local server is needed to try it.
 
-## Product overview
+## Core features
 
-Elvyn addresses four recurring problems: forgetting commitments, never checking in with yourself, procrastinating on hard tasks, and disorganized capture. Its core capabilities:
+- **AI conversational coaching** — a scoped personal coach grounded in your own tasks and progress, with intent-based context retrieval and structured responses rendered natively.
+- **Intelligent task management** — full CRUD with typed priority/status, snooze ("Not now"), reschedule, soft-delete cancel, and user-initiated AI breakdown ("Make it easier").
+- **Natural-language task creation and editing** — create, retime, reprioritize, and complete tasks from chat ("Remind me to call mum tomorrow at 2pm"); corrections merge into the open proposal instead of starting over.
+- **Recurring tasks, deadlines, and reminders** — weekly/multi-day/biweekly series with immediate occurrence visibility, explicit or 30-minute-default reminders, and overdue tracking.
+- **Brain Dumps and Check-ins** — instant always-free capture (saving never calls AI; conversion is an explicit parse → review → convert flow), plus optional morning/evening mood, goals, and reflection.
+- **Activity streak** — consecutive days of genuine activity in your own timezone; a broken streak is neutral information, not punishment.
+- **Conversational memory and contextual retrieval** — consented, retrievable memory built from conversations, Brain Dumps, and check-ins, cited per answer.
+- **Calendar integration** — two-way date views in-app plus optional sync of tasks to the device calendar.
+- **Voice responses** — server-side Gemini TTS in the Kore voice, with automatic read-aloud you can switch off.
+- **Local notifications** — device-owned reminders scheduled at save time; they fire offline with no server involved.
 
-- **Tasks** — full CRUD with typed priority/status, due dates, reminders, recurrence, snooze ("Not now"), reschedule, soft-delete cancel, and user-initiated AI breakdown ("Make it easier"). Unscheduled tasks are first-class citizens, not leftovers.
-- **Brain Dump** — instant, always-free capture. Saving never calls AI; a deterministic check flags possible tasks, and conversion is an explicit parse → review → convert flow that preserves the original.
-- **Check-ins** — optional morning/evening mood (1–5), goals, and reflection. Never mandatory, never faked.
-- **Activity streak** — consecutive days of genuine activity in the user's own timezone. A broken streak is neutral information, not punishment.
-- **AI coach** — a scoped personal coach grounded in the user's own tasks and progress, with intent-based context retrieval and structured responses rendered natively.
-- **Conversational memory** — consented, retrievable memory built from conversations, Brain Dumps, and check-ins (see [AI, memory and voice](#ai-memory-and-voice)).
-- **Voice** — speech recognition for capture and server-side Gemini TTS (Kore voice) with automatic speaking for assistant replies.
+Higher-risk capabilities (self-updating personality profiles, premium tiers, publishing) are deliberately deferred and not described here as shipped.
 
-Higher-risk capabilities (AI-driven task mutation, self-updating personality profiles, premium tiers, publishing) are deliberately deferred and not described here as shipped.
-
-## Technology stack and architecture
+## Technology stack
 
 | Layer | Technology | Responsibility |
 |---|---|---|
-| Mobile app | React Native + Expo SDK 57, TypeScript | All screens, navigation, local notifications, audio playback |
-| API | FastAPI (async Python) | REST endpoints, auth, AI orchestration, TTS streaming |
-| Database | Supabase PostgreSQL 17 + pgvector | Relational data, RLS enforcement, vector search |
-| ORM / migrations | SQLAlchemy 2.0 async + Alembic | Models, transactions, schema versions |
-| Auth | Supabase Auth | Identity; API verifies Supabase JWTs (ES256/JWKS) |
-| Background jobs | Celery + Upstash Redis (`rediss://`) | Reminders, recurrence, outbox delivery, memory indexing |
-| AI | Google Gemini (server-side only) | Chat, embeddings, TTS — keys never ship in the client |
-| Hosting | Railway | API, Worker, and Beat services |
+| Mobile app | React Native 0.86 + Expo SDK 57, TypeScript ~6.0 | All screens, navigation, local notifications, audio playback |
+| API | FastAPI 0.139 (async Python 3.12) | REST endpoints, auth, AI orchestration, TTS streaming |
+| Database | Supabase PostgreSQL + pgvector 0.5.1 | Relational data, RLS enforcement, vector search |
+| ORM / migrations | SQLAlchemy 2.0 + Alembic | Models, transactions, schema versions |
+| Auth | Supabase Auth | Identity; API verifies Supabase JWTs (JWKS, HS256 fallback) |
+| Background jobs | Unified maintenance runner on Railway Cron (hourly) | Memory indexing, recurrence, overdue events, outbox delivery |
+| AI | Google Gemini server-side (`google-genai` 2.19) | Chat, embeddings, TTS — keys never ship in the client |
+| Rate limiting | SlowAPI (in-process memory by default) | Per-endpoint request limits, Redis-independent |
+| Hosting | Railway | API service + scheduled Cron service |
 | Mobile builds | Expo EAS | Preview APK builds (`preview` profile) |
 
-Elvyn is a **modular monolith**, not microservices: one FastAPI app with domain modules (`app/users/`, `app/tasks/`, `app/braindump/`, `app/checkins/`, `app/ai/`, `app/memory/`, `app/wins/`), each owning models, services, and routers. The Expo app talks to the API over HTTPS with a Supabase JWT; the API talks to PostgreSQL (restricted role) and Redis; Celery workers share the same codebase and database.
+## Architecture
 
-```text
-Android app (Expo) ──HTTPS/JWT──▶ FastAPI API ──SQL──▶ Supabase PostgreSQL
-        │                              │  ▲                  ▲
-        │                         enqueue  │ poll             │
-        │                              ▼  │                  │
-        └───────── Expo push ◀── Celery Worker ◀── Celery Beat
-                                    (Redis broker)
+Elvyn is a **modular monolith**, not microservices: one FastAPI app with domain modules (`app/users/`, `app/tasks/`, `app/braindump/`, `app/checkins/`, `app/ai/`, `app/memory/`, `app/wins/`), each owning models, services, and routers. The Expo app talks to the API over HTTPS with a Supabase JWT; the API talks to PostgreSQL under a restricted role. A short-lived hourly runner executes the four maintenance operations and exits; there is no worker/queue architecture.
+
+```mermaid
+flowchart LR
+    App[Android app<br/>Expo] -- HTTPS + JWT --> API[FastAPI API<br/>REST + AI orchestration + TTS]
+    API -- SQL restricted role --> DB[(Supabase PostgreSQL<br/>+ pgvector + RLS)]
+    Cron[Railway Cron<br/>hourly runner] -- SQL restricted role --> DB
+    API -- server-side only --> Gemini[Google Gemini<br/>chat + embeddings + TTS]
+    Cron -- server-side only --> Gemini
+    App -- on-device --> Local[Local notifications<br/>+ calendar sync]
 ```
 
 See [Backend deployment](#backend-deployment-railway) for the live services.
@@ -71,19 +78,39 @@ Production API base URL:
 https://elvyn-api-production.up.railway.app
 ```
 
-Three persistent Railway services (all run from `change-backend/`):
+One persistent service plus one schedule (both run from `change-backend/`):
 
-| Service | Responsibility | Start command |
+| Service | Responsibility | Command |
 |---|---|---|
 | API | REST API, auth, AI, TTS streaming | `uvicorn main:app --host 0.0.0.0 --port $PORT` |
-| Worker | Reminders, recurrence, outbox delivery, memory indexing | `celery -A celery_app.celery_app worker --loglevel=INFO --concurrency=2 --queues=celery` |
-| Beat | Periodic schedule publishing | `celery -A celery_app.celery_app beat --loglevel=INFO` |
+| Cron (`0 * * * *`) | Memory indexing, recurring-task generation, overdue events, outbox delivery | `python -m app.maintenance_runner` |
 
 Health endpoints: `GET /health` (unauthenticated liveness, `{"status":"ok"}`), plus authenticated `GET /health/ready` and `GET /health/db`. API docs (`/docs`, `/openapi.json`) are disabled when `APP_ENV` is `production`, `staging`, or `hosted`.
 
-Beat schedules (defined in `celery_app.py`): recurring-task generation hourly, overdue-event recording and outbox delivery every minute, memory-index sweep every 15 minutes. **Run exactly one Beat instance** — duplicate schedulers enqueue duplicate jobs.
+The runner executes its four operations with independent commits — one operation's failure never rolls back the others — prints one JSON result line, and exits. Overlapping executions serialize on a session-level PostgreSQL advisory lock; a run that finds the lock held exits `0` with `skipped_locked` instead of duplicating work. Full settings and log reading: `docs/maintenance-runner-cron.md`.
 
 > No secrets are documented here. See [Environment variables](#environment-variables) for names and purposes only.
+
+## AI architecture
+
+- **Intent interpretation.** Chat messages route through an intent router and tool policy: task actions go to deterministic tools, coaching questions assemble scored context (tasks, memories, behavior), and out-of-scope requests load nothing.
+- **Deterministic task/date handling.** Dates, times, and reminders validate against the message text, not model confidence: a deterministic Lagos-timezone parser resolves expressions, cue checks reject invented clocks, and explicit reminder times are never shifted.
+- **Pending-action confirmation lifecycle.** Model-suggested mutations stage as `pending` proposals, shown as confirmation cards. Corrections merge into the open proposal (replaced rows record `superseded`, never rejection wording); missing details persist as drafts the follow-up completes. Nothing executes before Yes; rejections, cancellations, and expiry are distinct terminal states, and double taps stay idempotent.
+- **Memory retrieval and source attribution.** Retrieval filters by user and embedding model, and source cards appear only for records the answer actually cites — unrelated history never surfaces as "From your entries".
+- **Gemini TTS.** Model `gemini-3.8-flash-lite-tts`, voice **Kore**, on unary and streaming paths. Native clients fetch a short-lived encrypted stream ticket (`POST /api/ai/tts/stream-ticket`, consent- and rate-limit-gated) and play the progressive WAV stream (`GET /api/ai/tts/stream/{ticket}`); there is no device-TTS fallback and no second provider.
+- **Consent and privacy boundaries.** AI processing (`ai_processing_enabled`) and personal memory (`personal_memory_enabled`) are separate explicit gates; TTS and indexing refuse to run when consent is off. Retrieved records enter the prompt marked as untrusted reference data with numeric citations.
+
+**Speaking defaults.** Automatic speaking is **on by default** for new installs and can be turned off in Voice settings; an explicit opt-out is persisted and always honoured. Text chat is unaffected by voice settings, and hands-free continuous conversation is deferred (not implemented).
+
+**Honest limitation:** progressive TTS streaming is implemented and covered by backend and client unit tests, but **had not been verified on a physical Android device** at the time of writing — unit tests cannot prove Media3 plays the progressive stream correctly. Device verification is tracked as the next testing milestone.
+
+## Memory and embeddings
+
+With explicit consent (`personal_memory_enabled`), conversations, Brain Dumps, and check-ins are chunked, embedded, and stored in `memory_chunks` for retrieval-augmented chat. Retrieval filters by user and by the configured embedding model, so vectors from different models are never mixed in one result set. Disabling memory or AI processing stops indexing and retrieval; account deletion purges memory rows.
+
+Task actions append to `task_events` via a transactional outbox (`task_event_outbox`), drained hourly by the maintenance runner — a failed event write never blocks the task action.
+
+**Embeddings.** Model resolves from `EMBEDDING_MODEL`, then `GEMINI_EMBEDDING_MODEL`, defaulting to `gemini-embedding-2`. Production currently runs `gemini-embedding-001` at a fixed 768 dimensions (`EMBEDDING_DIM`, matching the `vector(768)` column). The hourly sweep automatically re-embeds chunks stamped with an older model (50 per source kind), so model changes migrate without manual purges.
 
 ## Android development and builds
 
@@ -102,31 +129,17 @@ Local builds read the API URL from `frontend/.env` (`EXPO_PUBLIC_API_URL`), whic
 eas build --platform android --profile preview
 ```
 
-The `preview` profile (`frontend/eas.json`) produces an installable APK (`buildType: apk`, internal distribution) with `EXPO_PUBLIC_API_URL=https://elvyn-api-production.up.railway.app` baked in at build time — no local server needed. Install the APK from the Expo build page (see [Download ELVYN for Android](#download-elvyn-for-android)); Android will ask to allow installs from the browser.
+The `preview` profile (root `eas.json`) produces an installable APK (internal distribution) talking to the hosted Railway backend — no local server needed. Install the APK from the Expo build page (see [Download ELVYN for Android](#download-elvyn-for-android)); Android will ask to allow installs from the browser.
 
-**Changing the API URL safely:** the single canonical source for builds is the profile `env` in `frontend/eas.json`, which overrides dashboard environments and `frontend/.env` at build time. Edit that one value; never hardcode URLs in screens or services, and keep `frontend/.env` on the LAN address for local development. The app refuses insecure (`http://`) URLs in preview/production builds and surfaces a configuration error instead of silently misbehaving.
+**Changing the API URL safely:** build-time values come from the EAS environment configuration for the profile in use (see `frontend/.env.example`); never hardcode URLs in screens or services, and keep `frontend/.env` on the LAN address for local development. The app refuses insecure (`http://`) or LAN URLs in preview/production builds and surfaces a configuration error instead of silently misbehaving.
 
 **Native requirements:** this is an Expo managed project — EAS runs prebuild from config, so there is no checked-in `android/` project to edit. Audio playback needs no manifest permission; microphone access for voice capture is added automatically by the speech-recognition plugin. Android builds require `frontend/google-services.json` (present in the repo) for the configured Firebase plugins.
 
-## AI, memory and voice
-
-**Conversational memory.** With explicit consent (`personal_memory_enabled`), conversations, Brain Dumps, and check-ins are chunked, embedded, and stored in `memory_chunks` for retrieval-augmented chat. Retrieval filters by user and by the configured embedding model, so vectors from different models are never mixed in one result set. Disabling memory or AI processing stops indexing and retrieval; account deletion purges memory rows.
-
-**Behavioural and reflective intelligence.** Task actions append to `task_events` via a transactional outbox (`task_event_outbox`), drained every minute by Celery — a failed event write never blocks the task action. The AI layer reads task context and memory snippets scoped to the current intent; it never receives a user's entire history, cannot touch financial data, and model-suggested actions always require user confirmation.
-
-**Embeddings.** Model resolves from `EMBEDDING_MODEL`, then `GEMINI_EMBEDDING_MODEL`, defaulting to `gemini-embedding-2`. Production currently runs `gemini-embedding-001` at a fixed 768 dimensions (`EMBEDDING_DIM`, matching the `vector(768)` column). A 15-minute sweep automatically re-embeds chunks stamped with an older model (50 per pass), so model changes migrate without manual purges.
-
-**Voice.** Assistant replies use server-side Gemini TTS, model `gemini-3.8-flash-lite-tts`, voice **Kore**. There is no device-TTS fallback and no second provider. Native clients fetch a short-lived encrypted stream ticket (`POST /api/ai/tts/stream-ticket`, consent- and rate-limit-gated) and play the progressive WAV stream (`GET /api/ai/tts/stream/{ticket}`) via `expo-audio`; web keeps the JSON/WAV endpoint (`POST /api/ai/tts`). TTS requests enforce authentication and AI-processing consent, and user text never appears in stream URLs.
-
-**Speaking defaults.** Automatic speaking is **on by default** for new installs and can be turned off in settings; an explicit opt-out is persisted and always honoured. Text chat is unaffected by voice settings, and hands-free continuous conversation is deferred (not implemented).
-
-**Honest limitation:** progressive TTS streaming is implemented and covered by backend and client unit tests, but **had not been verified on a physical Android device** at the time of writing — unit tests cannot prove Media3 plays the progressive stream correctly. Device verification is tracked as the next testing milestone.
-
 ## Security and privacy
 
-- **Authentication:** Supabase Auth issues JWTs; the API verifies signatures via JWKS and binds every request to the token's user id. Protected routes return 401 without a valid token.
+- **Authentication:** Supabase Auth issues JWTs; the API verifies signatures via JWKS (HS256 fallback for local setups) and binds every request to the token's user id. Protected routes return 401 without a valid token.
 - **Authorization:** every data query is scoped to the authenticated user; UUIDs are treated as unguessable, never as authorization. Task references exposed to clients are opaque owner-bound digests.
-- **Database:** the runtime uses the restricted `elvyn_app` role (no superuser, no RLS bypass); migrations use a separate owner connection. Row-Level Security is enabled and forced on user tables as defense-in-depth, verified against the live project.
+- **Database:** the runtime uses the restricted `elvyn_app` role (no superuser, no RLS bypass); migrations use a separate owner connection. Row-Level Security is enabled and forced on user tables as defense-in-depth, verified by a restricted-role test suite.
 - **Honest boundary:** RLS constrains what a connected role can read, but it does **not** protect against a compromised backend, a leaked owner credential, or a leaked service key. Application-level ownership checks remain the primary enforcement.
 - **Consent:** AI processing (`ai_processing_enabled`) and personal memory (`personal_memory_enabled`) are separate explicit gates plus server-side entitlements; TTS and indexing refuse to run when consent is off.
 - **Deletion:** account deletion removes the profile and user data transactionally and writes a tamper-evident tombstone; deleted accounts receive `410 Gone`, never silent re-creation.
@@ -134,7 +147,7 @@ The `preview` profile (`frontend/eas.json`) produces an installable APK (`buildT
 
 ## Setup and operations
 
-Prerequisites: Python 3.12, Node.js 20+, a Supabase project, an Upstash Redis database, and a Gemini API key. All backend commands run from `change-backend/`; frontend commands from `frontend/`.
+Prerequisites: Python 3.12, Node.js 20+, a Supabase project, and a Gemini API key. All backend commands run from `change-backend/`; frontend commands from `frontend/`.
 
 **Backend:**
 
@@ -151,14 +164,13 @@ alembic upgrade head
 uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
-**Worker and Beat** (separate processes, after setting `REDIS_URL`):
+**Maintenance runner** (same environment as the API, plus optional batch limits):
 
 ```bash
-celery -A celery_app.celery_app worker --loglevel=INFO --concurrency=2 --queues=celery
-celery -A celery_app.celery_app beat --loglevel=INFO
+python -m app.maintenance_runner
 ```
 
-On local Windows development, add `--pool=solo` to the worker command (prefork is unsupported there); production uses the configured pool. Never run two Beat instances.
+This runs the four hourly operations once and exits. In production it runs as a Railway Cron service (`0 * * * *`); locally it needs the same `DATABASE_URL` and `GEMINI_API_KEY` as the API. There is no worker, queue, or broker to run.
 
 **Frontend:**
 
@@ -175,7 +187,7 @@ npm run typecheck  # tsc --noEmit
 python -m pytest tests -q
 ```
 
-PostgreSQL-backed tests deselect automatically without a live test database.
+PostgreSQL-backed tests deselect automatically without a live test database; see the suite docstrings for the disposable-database URLs that enable them.
 
 **Android preview build:**
 
@@ -189,24 +201,40 @@ Requires EAS authentication (`eas whoami`) and the linked Expo project id in `fr
 
 Names and purposes only — never commit values.
 
-| Variable | Where | Purpose |
-|---|---|---|
-| `DATABASE_URL` | Backend | Restricted runtime PostgreSQL connection (`elvyn_app`) |
-| `SUPABASE_DB_URL` | Backend | Owner connection, used only by Alembic migrations |
-| `SUPABASE_URL` | Backend | Supabase project URL for JWKS verification |
-| `SUPABASE_JWT_SECRET` | Backend | HS256 fallback for local token verification |
-| `SUPABASE_SERVICE_ROLE_KEY` | Backend (optional) | Supabase Auth admin deletion on account removal |
-| `REDIS_URL` / `RATE_LIMIT_STORAGE_URI` | Backend | Upstash Redis broker (`rediss://`) and rate limiting |
-| `GEMINI_API_KEY` | Backend | Server-side Gemini access (chat, TTS, embeddings) |
-| `GEMINI_MODEL` | Backend | Chat/generation model name |
-| `EMBEDDING_MODEL` / `GEMINI_EMBEDDING_MODEL` | Backend | Embedding model (first set wins); 768-dim output |
-| `MEMORY_MIN_SIMILARITY` | Backend | Retrieval similarity threshold (default 0.55) |
-| `APP_ENV` | Backend | `production`/`staging`/`hosted` disables API docs |
-| `CORS_EXTRA_ORIGINS` | Backend | Extra allowed web origins (comma-separated; never `*`) |
-| `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT`, `DB_POOL_RECYCLE` | Backend | SQLAlchemy pool tuning (defaults 3/1/10s/300s) |
-| `EXPO_PUBLIC_API_URL` | Frontend | API base URL (build-time; `eas.json` for builds, `.env` for local dev) |
-| `EXPO_PUBLIC_APP_ENV` | Frontend | `development` / `preview` / `production` behavior switch |
-| `EXPO_PUBLIC_SUPABASE_URL`, `EXPO_PUBLIC_SUPABASE_ANON_KEY` | Frontend | Public Supabase client configuration |
+Backend API:
+
+| Variable | Purpose |
+|---|---|
+| `DATABASE_URL` | Restricted runtime PostgreSQL connection (`elvyn_app`) |
+| `SUPABASE_DB_URL` | Owner connection, used only by Alembic migrations |
+| `SUPABASE_URL` | Supabase project URL for JWKS verification |
+| `SUPABASE_JWT_SECRET` | HS256 fallback for local token verification |
+| `SUPABASE_SERVICE_ROLE_KEY` | Supabase Auth admin deletion on account removal (optional) |
+| `RATE_LIMIT_STORAGE_URI` | Rate-limit store (`memory://`; API needs no Redis) |
+| `GEMINI_API_KEY` | Server-side Gemini access (chat, TTS, embeddings) |
+| `GEMINI_MODEL` | Chat/generation model name |
+| `EMBEDDING_MODEL` / `GEMINI_EMBEDDING_MODEL` | Embedding model (first set wins); 768-dim output |
+| `MEMORY_MIN_SIMILARITY` | Retrieval similarity threshold (default 0.55) |
+| `APP_ENV` | `production`/`staging`/`hosted` disables API docs |
+| `CORS_EXTRA_ORIGINS` | Extra allowed web origins (comma-separated; never `*`) |
+| `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT`, `DB_POOL_RECYCLE` | SQLAlchemy pool tuning (defaults 3/1/10s/300s) |
+
+Maintenance runner (same process environment as the API):
+
+| Variable | Purpose |
+|---|---|
+| `DATABASE_URL` | Same restricted runtime connection as the API |
+| `GEMINI_API_KEY` | Embeddings for the memory sweep |
+| `SWEEP_LIMIT` | Memory batch size per source kind, 1–1000 (default 50) |
+| `OUTBOX_LIMIT` | Outbox batch size, 1–1000 (default 100) |
+
+Frontend (build-time `EXPO_PUBLIC_*`):
+
+| Variable | Purpose |
+|---|---|
+| `EXPO_PUBLIC_API_URL` | API base URL (EAS environment for builds, `.env` for local dev) |
+| `EXPO_PUBLIC_APP_ENV` | `development` / `preview` / `production` behavior switch |
+| `EXPO_PUBLIC_SUPABASE_URL`, `EXPO_PUBLIC_SUPABASE_ANON_KEY` | Public Supabase client configuration |
 
 ## Project structure
 
@@ -215,39 +243,52 @@ change-app/
 ├── README.md                    # This file
 ├── README_change.md             # Historical session notes (feature work log)
 ├── README_CHANGES.md            # Historical session notes (older workspace state)
-├── docs/images/                 # README assets (Android preview QR code)
+├── eas.json                     # EAS build profiles (root)
+├── docs/                        # Cron runbook, README assets
 ├── change-backend/
 │   ├── main.py                  # FastAPI app, CORS, health routes, middleware
-│   ├── celery_app.py            # Celery app, broker config, Beat schedule
 │   ├── app/                     # Domain modules: users, tasks, braindump,
 │   │                            # checkins, ai, memory, wins (+ shared db/auth)
+│   ├── app/maintenance_runner.py # Hourly unified runner (Cron entry point)
 │   ├── alembic/                 # Migrations (head via `alembic current`)
 │   ├── tests/                   # Backend test suite (pytest)
 │   ├── scripts/                 # Diagnostics (e.g. retrieval checks)
 │   └── docs/                    # Security assessments and verification reports
 └── frontend/
     ├── app.json                 # Expo config (plugins, permissions, EAS project)
-    ├── eas.json                 # Build profiles (preview APK → Railway backend)
     ├── screens/ services/ components/ navigation/ utils/ theme/
     └── google-services.json     # Android Firebase config (required to build)
 ```
 
+## Testing
+
+Verified commands and latest known results from the 22 December 2026 verification (a snapshot, not a guarantee for future revisions):
+
+| Suite | Command (from `frontend/` / `change-backend/`) | Result |
+|---|---|---|
+| Backend | `python -m pytest tests -q` | 785 passing |
+| Backend (PostgreSQL) | per-file with disposable test URLs | RLS 10, runner 10, memory 7, series 9 |
+| Frontend | `npm test` | 452 passing, 37 suites |
+| TypeScript | `npm run typecheck` | clean |
+
+The PostgreSQL suites must run one file per process (each rebinds the test engine); see the header of each `test_*_postgres.py` file for its disposable-database URL.
+
+## Project status
+
+ELVYN is an actively developed MVP, currently distributed as an internal Android preview. It is not on the Play Store and has no public production release. Device verification (notifications, TTS playback, voice capture) and live-model acceptance remain the next testing milestones before any wider release.
+
 ## Troubleshooting
 
-- **App shows an API configuration error on launch:** the build's `EXPO_PUBLIC_API_URL` is missing or insecure. Preview/production builds require an `https://` URL from the `eas.json` profile env; check it with `node -e "console.log(require('./eas.json').build.preview.env.EXPO_PUBLIC_API_URL)"`.
+- **App shows an API configuration error on launch:** the build's `EXPO_PUBLIC_API_URL` is missing or insecure. Preview/production builds require a public `https://` URL from the EAS environment configuration for the profile in use.
 - **Physical device can't reach local backend:** run uvicorn with `--host 0.0.0.0` and set `frontend/.env` to the machine's current LAN IP (it changes between networks).
 - **`/docs` visible on a hosted API:** `APP_ENV` is not set to `production`/`staging`/`hosted` on that service.
-- **Duplicate scheduled jobs:** more than one Beat instance is running — scale Beat to exactly one replica.
-- **Memory search returns nothing after a model change:** chunks stamped with the old model are excluded until the 15-minute sweep re-embeds them; check `embedding_model` distribution in `memory_chunks`.
-- **Celery `Event loop is closed`:** fixed by the loop-aware Gemini client lifecycle — ensure the worker runs code including that fix.
-- **`expo doctor` version-drift warnings:** pre-existing advisory findings (nested patch duplicates, Hermes/expo minor advisories); the preview APK builds with them, but align versions deliberately before release builds.
+- **Memory search returns nothing after a model change:** chunks stamped with the old model are excluded until the hourly sweep re-embeds them; check `embedding_model` distribution in `memory_chunks`.
+- **A Cron tick reports `partial`:** read the failing operation's `error` on the JSON line, then stderr around the same timestamp; see `docs/maintenance-runner-cron.md`.
 
 ## Further documentation
 
 - `README_change.md` / `README_CHANGES.md` — historical working notes from earlier sessions. Useful context, but they describe past workspace states; this README is authoritative for current behavior.
 - `change-backend/docs/` — restricted-role security assessment, live verification reports, and migration notes.
 - `change-backend/docs/production-deployment.md` — service topology and operations reference.
-
-## Verification status
-
-Honestly stated as of the latest preview build: backend (556 tests) and frontend (422 tests) suites pass; Railway API/Worker/Beat verified alive with read-only checks; the embedding fleet migrated to `gemini-embedding-001` via the automatic sweep. **Not yet done:** physical-device verification of progressive TTS playback, and dashboard confirmation that Railway runs the latest commit. Features above marked as deferred (hands-free conversation, premium tiers, publishing) are not implemented.
+- `docs/maintenance-runner-cron.md` — Cron settings, exit codes, and log reading.
+- `NOTIFICATIONS.md` — local-notification design and device test plan (note: its Celery/Beat/Firebase-remote sections describe the retired architecture).
